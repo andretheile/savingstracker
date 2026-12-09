@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.kpis.engine import KPIEngine, TransactionAggregates
+from savingstracker.kpis.engine import KPIEngine, TransactionAggregates
 
 
 def test_kpi_engine_validation():

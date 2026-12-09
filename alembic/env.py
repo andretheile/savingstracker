@@ -6,17 +6,17 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from src.config import settings
-from src.core.base_model import Base
+from savingstracker.config import settings
+from savingstracker.core.base_model import Base
 # Import all models to ensure they are registered on Base.metadata
-import src.users.models  # noqa
-import src.auth.models  # noqa
-import src.accounts.models  # noqa
-import src.banking.models  # noqa
-import src.transactions.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
+import savingstracker.users.models  # noqa
+import savingstracker.auth.models  # noqa
+import savingstracker.accounts.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

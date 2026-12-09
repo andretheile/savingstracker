@@ -4,16 +4,16 @@ import uuid
 from decimal import Decimal
 
 # Ensure all SQLAlchemy models are registered
-import src.accounts.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.classification.models import ClassificationRule
-from src.classification.service import _matches
-from src.transactions.models import Transaction
+import savingstracker.accounts.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.classification.models import ClassificationRule
+from savingstracker.classification.service import _matches
+from savingstracker.transactions.models import Transaction
 
 
 def test_rule_matching_contains():

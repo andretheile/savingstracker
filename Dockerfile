@@ -7,15 +7,16 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-# ── Python deps ────────────────────────────────────────────
+# ── Python deps & package ──────────────────────────────────
 FROM python:3.12-slim AS builder
 
 WORKDIR /app
 RUN pip install --no-cache-dir uv
-COPY pyproject.toml ./
+COPY pyproject.toml README.md LICENSE ./
+COPY src/ ./src/
 
 RUN uv venv /app/.venv && \
-    uv pip install --python /app/.venv/bin/python -r pyproject.toml
+    uv pip install --python /app/.venv/bin/python ".[all]"
 
 # ── Runtime ────────────────────────────────────────────────
 FROM python:3.12-slim AS runtime
@@ -27,9 +28,8 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 COPY alembic.ini ./
 COPY alembic/ ./alembic/
-COPY src/ ./src/
 COPY --from=frontend /frontend/dist ./frontend/dist
 
 EXPOSE 8000
 
-CMD ["python", "-m", "src.main"]
+CMD ["python", "-m", "savingstracker.main"]

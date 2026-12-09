@@ -9,8 +9,15 @@ How the running app is structured: domains, data model, bank sync, and security.
 A household is one `users` row. Google accounts attach via `auth_identities`. Partners join with an invite, not a second household.
 
 ```
-src/
-├── core/             # Engine, sessions, Fernet, Redis helpers
+src/savingstracker/
+├── cli.py            # `savingstracker` CLI (`db migrate/status`, `sync login/once/backfill/status`)
+├── contract.toml     # Tilee runtime contract (shipped inside wheel)
+├── db.py             # psycopg helpers preserving PGOPTIONS / search_path
+├── logs.py           # Secret-redacting logging for CLI & sync
+├── migrate.py        # Packaged plain-SQL migration runner
+├── migrations/       # Versioned SQL migrations + dashboard views (account_balances, transactions_enriched, monthly_cashflow)
+├── sync/             # Headless FinTS sync, 0600 state/pending-TAN files, backfill, status
+├── core/             # Async SQLAlchemy engine (PGOPTIONS-aware), sessions, Fernet, optional Redis
 ├── auth/             # Google OAuth, session, invites, admin household wipe
 ├── users/            # Household row, Telegram link, per-household secrets
 ├── accounts/         # Giro / depot flags, household inclusion
@@ -114,7 +121,7 @@ erDiagram
 
 Also present (same as before): `categories`, `classification_rules`, `kpi_definitions`, `kpi_snapshots`, `projection_configs`, `projection_snapshots`, `monthly_reports`.
 
-`ensure_schema()` adds columns on existing DBs when compose skips Alembic (production image runs `python -m src.main`). Local compose can run `alembic upgrade head`.
+`ensure_schema()` adds columns on existing DBs when compose skips migrations (production image runs `python -m savingstracker.main`). Local compose and Tilee run `savingstracker db migrate`.
 
 ---
 

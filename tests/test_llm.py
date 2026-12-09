@@ -11,24 +11,27 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.auth.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.accounts.service import create_account
-from src.auth.dependencies import get_current_user, require_login
-from src.classification.service import seed_default_categories
-from src.core.base_model import Base
-from src.core.dependencies import get_db
-from src.llm.agent import clear_history, run_agent
-from src.llm.tools import execute_tool
-from src.main import app
-from src.telegram_bot.handlers.chat import chat_handler, split_telegram
-from src.users.service import get_or_create_default_user, get_or_create_user_by_telegram_id
+import savingstracker.accounts.models  # noqa
+import savingstracker.auth.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.accounts.service import create_account
+from savingstracker.auth.dependencies import get_current_user, require_login
+from savingstracker.classification.service import seed_default_categories
+from savingstracker.core.base_model import Base
+from savingstracker.core.dependencies import get_db
+from savingstracker.llm.agent import clear_history, run_agent
+from savingstracker.llm.tools import execute_tool
+from savingstracker.main import app
+from savingstracker.telegram_bot.handlers.chat import chat_handler, split_telegram
+from savingstracker.users.service import (
+    get_or_create_default_user,
+    get_or_create_user_by_telegram_id,
+)
 
 
 @pytest.fixture
@@ -322,7 +325,7 @@ async def test_llm_agent_tool_loop(async_session: AsyncSession):
         return {"role": "assistant", "content": "Joint Giro is in household view."}
 
     clear_history(999)
-    with patch("src.llm.agent.chat_completion", side_effect=fake_completion):
+    with patch("savingstracker.llm.agent.chat_completion", side_effect=fake_completion):
         reply = await run_agent(async_session, user.id, "Which accounts are household?", 999)
     assert "Joint Giro" in reply
     assert calls["n"] == 2
@@ -331,7 +334,7 @@ async def test_llm_agent_tool_loop(async_session: AsyncSession):
 
 @pytest.mark.asyncio
 async def test_agent_emits_thinking_and_tool_events(async_session: AsyncSession):
-    from src.llm.agent import iter_agent_events, major_thinking_points
+    from savingstracker.llm.agent import iter_agent_events, major_thinking_points
 
     points = major_thinking_points(
         "I should look at household accounts first.\n\nThen I can answer with the giro balance."
@@ -363,7 +366,7 @@ async def test_agent_emits_thinking_and_tool_events(async_session: AsyncSession)
 
     clear_history("events-1")
     events = []
-    with patch("src.llm.agent.chat_completion", side_effect=fake_completion):
+    with patch("savingstracker.llm.agent.chat_completion", side_effect=fake_completion):
         async for event in iter_agent_events(
             async_session, user.id, "Which accounts are household?", "events-1"
         ):
@@ -406,9 +409,9 @@ async def test_chat_handler_requires_openrouter_key(async_session: AsyncSession)
         yield async_session
 
     with (
-        patch("src.users.credentials.settings.openrouter_api_key", ""),
+        patch("savingstracker.users.credentials.settings.openrouter_api_key", ""),
         patch(
-            "src.telegram_bot.handlers.common.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.common.get_standalone_session",
             side_effect=mock_standalone,
         ),
     ):
@@ -419,7 +422,7 @@ async def test_chat_handler_requires_openrouter_key(async_session: AsyncSession)
 
 
 def test_group_addressing_helpers():
-    from src.telegram_bot.handlers.chat import bot_was_addressed, strip_bot_mention
+    from savingstracker.telegram_bot.handlers.chat import bot_was_addressed, strip_bot_mention
 
     assert strip_bot_mention("@SavingsBot rent this month?", "SavingsBot") == "rent this month?"
 
@@ -509,22 +512,22 @@ async def test_group_chat_replies_when_mentioned(async_session: AsyncSession):
         yield async_session
 
     with (
-        patch("src.users.credentials.settings.openrouter_api_key", "sk-test"),
+        patch("savingstracker.users.credentials.settings.openrouter_api_key", "sk-test"),
         patch(
-            "src.telegram_bot.handlers.chat.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.chat.get_standalone_session",
             side_effect=mock_standalone,
         ),
         patch(
-            "src.telegram_bot.handlers.common.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.common.get_standalone_session",
             side_effect=mock_standalone,
         ),
         patch(
-            "src.telegram_bot.handlers.chat.run_agent",
+            "savingstracker.telegram_bot.handlers.chat.run_agent",
             new_callable=AsyncMock,
             return_value="Groceries: 120",
         ),
         patch(
-            "src.telegram_bot.handlers.common.settings.telegram_allowed_chat_ids",
+            "savingstracker.telegram_bot.handlers.common.settings.telegram_allowed_chat_ids",
             "-1001",
         ),
     ):
@@ -565,14 +568,14 @@ async def test_group_chat_denies_unlisted_group(async_session: AsyncSession):
         yield async_session
 
     with (
-        patch("src.users.credentials.settings.openrouter_api_key", "sk-test"),
+        patch("savingstracker.users.credentials.settings.openrouter_api_key", "sk-test"),
         patch(
-            "src.telegram_bot.handlers.common.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.common.get_standalone_session",
             side_effect=mock_standalone,
         ),
-        patch("src.telegram_bot.handlers.chat.run_agent", run_agent),
+        patch("savingstracker.telegram_bot.handlers.chat.run_agent", run_agent),
         patch(
-            "src.telegram_bot.handlers.common.settings.telegram_allowed_chat_ids",
+            "savingstracker.telegram_bot.handlers.common.settings.telegram_allowed_chat_ids",
             "",
         ),
     ):
@@ -588,7 +591,7 @@ async def test_group_chat_denies_unlisted_group(async_session: AsyncSession):
 async def test_group_chat_allows_unlinked_member_in_allowlisted_group(
     async_session: AsyncSession,
 ):
-    from src.users.service import get_or_create_default_user
+    from savingstracker.users.service import get_or_create_default_user
 
     household = await get_or_create_default_user(async_session)
     mention = MagicMock()
@@ -622,18 +625,18 @@ async def test_group_chat_allows_unlinked_member_in_allowlisted_group(
         yield async_session
 
     with (
-        patch("src.users.credentials.settings.openrouter_api_key", "sk-test"),
+        patch("savingstracker.users.credentials.settings.openrouter_api_key", "sk-test"),
         patch(
-            "src.telegram_bot.handlers.chat.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.chat.get_standalone_session",
             side_effect=mock_standalone,
         ),
         patch(
-            "src.telegram_bot.handlers.common.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.common.get_standalone_session",
             side_effect=mock_standalone,
         ),
-        patch("src.telegram_bot.handlers.chat.run_agent", run_agent),
+        patch("savingstracker.telegram_bot.handlers.chat.run_agent", run_agent),
         patch(
-            "src.telegram_bot.handlers.common.settings.telegram_allowed_chat_ids",
+            "savingstracker.telegram_bot.handlers.common.settings.telegram_allowed_chat_ids",
             "-1001",
         ),
     ):
@@ -656,7 +659,7 @@ async def test_telegram_status_includes_llm_fields(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_set_llm_config_validates_and_persists(client: AsyncClient, household_user, async_session: AsyncSession):
-    with patch("src.telegram_bot.router.validate_api_key", new_callable=AsyncMock) as validate:
+    with patch("savingstracker.telegram_bot.router.validate_api_key", new_callable=AsyncMock) as validate:
         res = await client.post(
             "/api/telegram/llm",
             json={
@@ -673,7 +676,7 @@ async def test_set_llm_config_validates_and_persists(client: AsyncClient, househ
 
 @pytest.mark.asyncio
 async def test_web_llm_chat_endpoint(client: AsyncClient, async_session: AsyncSession):
-    from src.config import settings
+    from savingstracker.config import settings
 
     old_key = settings.openrouter_api_key
     try:
@@ -709,8 +712,8 @@ async def test_web_llm_chat_endpoint(client: AsyncClient, async_session: AsyncSe
             yield async_session
 
         with (
-            patch("src.llm.router.iter_agent_events", side_effect=fake_events),
-            patch("src.llm.router.get_standalone_session", side_effect=mock_standalone),
+            patch("savingstracker.llm.router.iter_agent_events", side_effect=fake_events),
+            patch("savingstracker.llm.router.get_standalone_session", side_effect=mock_standalone),
         ):
             ok = await client.post("/api/llm/chat", json={"message": "How is cashflow?"})
             assert ok.status_code == 200
@@ -731,7 +734,7 @@ async def test_web_llm_chat_endpoint(client: AsyncClient, async_session: AsyncSe
 async def test_llm_sync_bank_tools(async_session: AsyncSession):
     user = await get_or_create_user_by_telegram_id(async_session, 7771, "Sync User")
     with patch(
-        "src.llm.tools.start_household_sync",
+        "savingstracker.llm.tools.start_household_sync",
         AsyncMock(
             return_value={
                 "status": "needs_approval",
@@ -745,7 +748,7 @@ async def test_llm_sync_bank_tools(async_session: AsyncSession):
         start.assert_awaited_once()
 
     with patch(
-        "src.llm.tools.confirm_household_sync",
+        "savingstracker.llm.tools.confirm_household_sync",
         AsyncMock(return_value={"status": "synced", "bank": "DKB", "message": "Sync completed."}),
     ) as confirm:
         result = _parse(await execute_tool(async_session, user.id, "confirm_bank_sync", {}))

@@ -5,23 +5,23 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.fernet import Fernet
 
-from src.config import Settings
-from src.core.cache import (
+from savingstracker.config import Settings
+from savingstracker.core.cache import (
     cache_get,
     cache_invalidate,
     cache_set,
     close_redis,
     rate_limit_check,
 )
-from src.core.database import dispose_engine, get_session, get_standalone_session
-from src.core.dependencies import get_db
-from src.core.security import _get_fernet, decrypt_field, encrypt_field
+from savingstracker.core.database import dispose_engine, get_session, get_standalone_session
+from savingstracker.core.dependencies import get_db
+from savingstracker.core.security import _get_fernet, decrypt_field, encrypt_field
 
 
 @pytest.fixture(autouse=True)
 def setup_encryption_key():
-    from src.config import settings
-    from src.core import security
+    from savingstracker.config import settings
+    from savingstracker.core import security
     key = Fernet.generate_key().decode()
     settings.encryption_key = key
     security._fernet = Fernet(key.encode())
@@ -39,9 +39,9 @@ def test_config_settings():
 
 
 def test_persist_env_value(tmp_path, monkeypatch):
-    import src.core.envfile as envfile
-    from src.config import settings
-    from src.core.envfile import persist_env_value
+    import savingstracker.core.envfile as envfile
+    from savingstracker.config import settings
+    from savingstracker.core.envfile import persist_env_value
 
     env = tmp_path / ".env"
     env.write_text("FOO=1\n")
@@ -73,7 +73,7 @@ def test_security_invalid_decryption():
 
 
 def test_security_missing_key():
-    from src.core import security
+    from savingstracker.core import security
     old_key = security.settings.encryption_key
     old_fernet = security._fernet
     try:
@@ -110,7 +110,7 @@ async def test_cache_helpers():
     mock_pipe.execute = AsyncMock(return_value=[1, True])
     mock_redis.pipeline = MagicMock(return_value=mock_pipe)
 
-    with patch("src.core.cache.get_redis", return_value=mock_redis):
+    with patch("savingstracker.core.cache.get_redis", return_value=mock_redis):
         # 1. JSON get
         res1 = await cache_get("key1")
         assert res1 == {"foo": "bar"}
@@ -140,7 +140,7 @@ async def test_cache_helpers():
         assert blocked is False
 
     # Close redis test
-    from src.core import cache
+    from savingstracker.core import cache
     cache._pool = mock_redis
     await close_redis()
     assert cache._pool is None
@@ -160,8 +160,8 @@ async def test_database_and_dependencies():
 
     mock_factory = MagicMock(side_effect=lambda: MockCM())
 
-    with patch("src.core.database.async_session_factory", mock_factory), \
-         patch("src.core.dependencies.async_session_factory", mock_factory):
+    with patch("savingstracker.core.database.async_session_factory", mock_factory), \
+         patch("savingstracker.core.dependencies.async_session_factory", mock_factory):
         async for session in get_session():
             assert session == mock_session
 
@@ -172,6 +172,6 @@ async def test_database_and_dependencies():
             assert session == mock_session
 
     mock_engine = AsyncMock()
-    with patch("src.core.database.engine", mock_engine):
+    with patch("savingstracker.core.database.engine", mock_engine):
         await dispose_engine()
         mock_engine.dispose.assert_called_once()

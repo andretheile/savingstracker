@@ -7,20 +7,20 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.classification.models import ClassificationRule
-from src.classification.service import (
+import savingstracker.accounts.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.classification.models import ClassificationRule
+from savingstracker.classification.service import (
     _matches,
     classify_batch,
     classify_transaction,
     seed_default_categories,
 )
-from src.core.base_model import Base
-from src.transactions.models import Transaction
+from savingstracker.core.base_model import Base
+from savingstracker.transactions.models import Transaction
 
 
 @pytest.fixture
@@ -141,7 +141,7 @@ async def test_classify_and_batch(async_session: AsyncSession):
 
 
 def test_extract_ibans_and_internal_transfer():
-    from src.classification.service import extract_ibans, is_internal_transfer
+    from savingstracker.classification.service import extract_ibans, is_internal_transfer
 
     assert extract_ibans("DE36120300001085715538Andre Theile") == {"DE36120300001085715538"}
     tx = Transaction(
@@ -168,10 +168,10 @@ def test_extract_ibans_and_internal_transfer():
 
 @pytest.mark.asyncio
 async def test_builtin_rules_transfers_and_exclude(async_session: AsyncSession):
-    from src.accounts.service import create_account
-    from src.balance_sheets.service import generate_balance_sheet
-    from src.transactions.service import add_transaction
-    from src.users.service import get_or_create_user_by_telegram_id
+    from savingstracker.accounts.service import create_account
+    from savingstracker.balance_sheets.service import generate_balance_sheet
+    from savingstracker.transactions.service import add_transaction
+    from savingstracker.users.service import get_or_create_user_by_telegram_id
 
     user = await get_or_create_user_by_telegram_id(async_session, 424242, "Andre")
     await seed_default_categories(async_session)
@@ -243,11 +243,11 @@ async def test_builtin_rules_transfers_and_exclude(async_session: AsyncSession):
 
 @pytest.mark.asyncio
 async def test_depot_transfer_category_and_cashflow(async_session: AsyncSession):
-    from src.accounts.service import create_account
-    from src.balance_sheets.service import generate_balance_sheet
-    from src.classification.models import Category
-    from src.transactions.service import add_transaction
-    from src.users.service import get_or_create_user_by_telegram_id
+    from savingstracker.accounts.service import create_account
+    from savingstracker.balance_sheets.service import generate_balance_sheet
+    from savingstracker.classification.models import Category
+    from savingstracker.transactions.service import add_transaction
+    from savingstracker.users.service import get_or_create_user_by_telegram_id
 
     user = await get_or_create_user_by_telegram_id(async_session, 434343, "Andre")
     await seed_default_categories(async_session)
@@ -330,11 +330,11 @@ async def test_depot_transfer_category_and_cashflow(async_session: AsyncSession)
 
 @pytest.mark.asyncio
 async def test_depot_iban_registered_before_account_sync(async_session: AsyncSession):
-    from src.accounts.service import create_account
-    from src.classification.models import Category
-    from src.classification.service import reclassify_user_transactions
-    from src.transactions.service import add_transaction
-    from src.users.service import get_or_create_user_by_telegram_id
+    from savingstracker.accounts.service import create_account
+    from savingstracker.classification.models import Category
+    from savingstracker.classification.service import reclassify_user_transactions
+    from savingstracker.transactions.service import add_transaction
+    from savingstracker.users.service import get_or_create_user_by_telegram_id
 
     user = await get_or_create_user_by_telegram_id(async_session, 454545, "Andre")
     await seed_default_categories(async_session)
@@ -370,7 +370,7 @@ async def test_depot_iban_registered_before_account_sync(async_session: AsyncSes
 
 
 def test_rule_value_from_transaction_strips_iban_and_noise():
-    from src.classification.service import rule_value_from_transaction
+    from savingstracker.classification.service import rule_value_from_transaction
 
     salary = Transaction(
         account_id=uuid.uuid4(),
@@ -395,11 +395,11 @@ def test_rule_value_from_transaction_strips_iban_and_noise():
 
 @pytest.mark.asyncio
 async def test_manual_salary_label_learns_employer_rule(async_session: AsyncSession):
-    from src.accounts.service import create_account
-    from src.classification.models import Category
-    from src.classification.service import reclassify_user_transactions
-    from src.transactions.service import add_transaction
-    from src.users.service import get_or_create_user_by_telegram_id
+    from savingstracker.accounts.service import create_account
+    from savingstracker.classification.models import Category
+    from savingstracker.classification.service import reclassify_user_transactions
+    from savingstracker.transactions.service import add_transaction
+    from savingstracker.users.service import get_or_create_user_by_telegram_id
 
     user = await get_or_create_user_by_telegram_id(async_session, 464646, "Andre")
     await seed_default_categories(async_session)
@@ -468,10 +468,10 @@ async def test_manual_salary_label_learns_employer_rule(async_session: AsyncSess
 
 @pytest.mark.asyncio
 async def test_builtin_salary_matches_lohn_and_entgelt(async_session: AsyncSession):
-    from src.accounts.service import create_account
-    from src.classification.models import Category
-    from src.transactions.service import add_transaction
-    from src.users.service import get_or_create_user_by_telegram_id
+    from savingstracker.accounts.service import create_account
+    from savingstracker.classification.models import Category
+    from savingstracker.transactions.service import add_transaction
+    from savingstracker.users.service import get_or_create_user_by_telegram_id
 
     user = await get_or_create_user_by_telegram_id(async_session, 474747, "Andre")
     await seed_default_categories(async_session)

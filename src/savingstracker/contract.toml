@@ -1,0 +1,92 @@
+# Runtime contract for hosting savingstracker as a data-sync package (e.g. inside Tilee).
+# Ships inside the savingstracker wheel; read via:
+#   importlib.resources.files("savingstracker").joinpath("contract.toml")
+
+schema_version = 1
+
+[package]
+name = "savingstracker"
+extra = "core" # default install covers `savingstracker db ...` and `savingstracker sync ...` (wheels only)
+
+[network]
+# Exact HTTPS FinTS/HBCI endpoints reached by `savingstracker sync` (via python-fints). No plain HTTP.
+protocol = "https"
+hosts = [
+    "fints.dkb.de",
+    "fints.deutsche-bank.de",
+    "hbci.postbank.de",
+    "fints.ing.de",
+    "fints.commerzbank.de",
+    "hbci-01.hypovereinsbank.de",
+]
+
+[secrets]
+# Environment variables read during sign-in and FinTS sync; never stored in database tables by the CLI.
+env = [
+    "SAVINGSTRACKER_BANK_BLZ",
+    "SAVINGSTRACKER_BANK_LOGIN",
+    "SAVINGSTRACKER_BANK_PIN",
+]
+optional_env = [
+    "FINTS_PRODUCT_ID",
+    "SAVINGSTRACKER_FINTS_URL",
+]
+# FinTS dialog/system state lives inside SAVINGSTRACKER_STATE_DIR (dir mode 0700, files mode 0600).
+# Neither file stores the bank PIN.
+outputs = [
+    { path = "$SAVINGSTRACKER_STATE_DIR/fints_state.bin", purpose = "Serialized FinTS client state (system_id, BPD, UPD) refreshed on each session", mode = "0600", persistent = true },
+    { path = "$SAVINGSTRACKER_STATE_DIR/tan_pending.json", purpose = "Temporary paused FinTS dialog between step 1 and `--code` / `--confirm` (deleted on completion, 15m TTL)", mode = "0600", persistent = false },
+]
+
+[database]
+# Database connection comes from SAVINGSTRACKER_DATABASE_URL (falls back to DATABASE_URL).
+# Target schema is preserved from PGOPTIONS (e.g. `-c search_path=<schema>`), URL `options=`,
+# or SAVINGSTRACKER_DATABASE_SCHEMA. Migrations succeed as a plain role owning one schema with
+# no CREATE privilege on `public`.
+env = ["SAVINGSTRACKER_DATABASE_URL"]
+fallback_env = ["DATABASE_URL"]
+schema_env = ["PGOPTIONS", "SAVINGSTRACKER_DATABASE_SCHEMA"]
+migrate = ["savingstracker", "db", "migrate", "--json"]
+status = ["savingstracker", "db", "status", "--json"]
+
+# Stable read surface for dashboards (all timestamps UTC; monetary amounts in account currency).
+views = [
+    "account_balances",      # active accounts with live balance = initial_balance + SUM(transactions.amount)
+    "transactions_enriched", # transactions joined with account and category metadata
+    "monthly_cashflow",      # monthly household total_income, total_expense, net_cashflow, savings_rate_pct
+]
+tables = [
+    "accounts",             # bank accounts (id, name, iban, currency, initial_balance, include_in_household, is_depot, is_active)
+    "transactions",         # deduplicated bank transactions (account_id, category_id, transaction_date, value_date, amount, description, counterparty, reference, exclude_from_totals)
+    "categories",           # income / expense / transfer categories (name, icon, direction, sort_order)
+    "classification_rules", # priority-ordered auto-classification rules (field, operator, value, priority)
+    "kpi_definitions",      # built-in and custom KPI formulas
+    "kpi_snapshots",        # computed KPI values per period
+    "projection_configs",   # compound growth projection settings
+    "projection_snapshots", # computed nominal & real projections
+    "monthly_reports",      # stored monthly financial digests
+    "sync_state",           # JSONB bookkeeping (sync_status, bank_auth, backfill progress)
+]
+
+[commands]
+# Two-step non-interactive login (exit 0 = signed in, exit 3 = mfa_required, exit 1 = error).
+# For DKB decoupled app approval, approve in the banking app and pass `--code OK` (or `--confirm`).
+login_start = ["savingstracker", "sync", "login", "--json"]
+login_code = ["savingstracker", "sync", "login", "--code", "{code}", "--json"]
+
+# Incremental refresh pass (~5-20 s steady state, inside a 60 s refresh budget; handles SIGTERM
+# cooperatively between accounts). Exits 3 (`mfa_required`) and pauses the FinTS dialog if the
+# bank requires decoupled app approval or a TAN.
+sync_once = ["savingstracker", "sync", "once", "--json"]
+sync_once_budget_s = 60
+
+# Resumable historical import across accounts (progress saved in sync_state).
+backfill = ["savingstracker", "sync", "backfill", "--since", "{since}", "--json"]
+
+# Read-only status report from Postgres and state directory (makes no bank network calls).
+status = ["savingstracker", "sync", "status", "--json"]
+
+[disk]
+state_dir_env = "SAVINGSTRACKER_STATE_DIR"
+state_dir_approx_bytes = 32768 # ~8-32 KB for fints_state.bin (+ transient tan_pending.json)
+db_bytes_per_1000_tx = 1048576 # ~1 MB in Postgres per 1,000 transactions + indexes

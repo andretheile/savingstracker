@@ -9,13 +9,13 @@ import pytest
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.banking.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.banking.adapters.base import AuthResult, BankAccountInfo, RawTransaction
-from src.banking.adapters.fints_adapter import FinTSAdapter
-from src.banking.service import (
+import savingstracker.accounts.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.banking.adapters.base import AuthResult, BankAccountInfo, RawTransaction
+from savingstracker.banking.adapters.fints_adapter import FinTSAdapter
+from savingstracker.banking.service import (
     clear_pending_syncs,
     complete_tan_sync,
     confirm_household_sync,
@@ -26,14 +26,14 @@ from src.banking.service import (
     sync_bank_connection,
     upsert_bank_connection,
 )
-from src.core.base_model import Base
-from src.users.service import get_or_create_user_by_telegram_id
+from savingstracker.core.base_model import Base
+from savingstracker.users.service import get_or_create_user_by_telegram_id
 
 
 @pytest.fixture(autouse=True)
 def setup_encryption_key():
-    from src.config import settings
-    from src.core import security
+    from savingstracker.config import settings
+    from savingstracker.core import security
     key = Fernet.generate_key().decode()
     settings.encryption_key = key
     security._fernet = Fernet(key.encode())
@@ -76,7 +76,7 @@ async def test_create_and_sync_bank_connection(async_session: AsyncSession):
     assert "not found" in msg
 
     # Test sync rate limit
-    with patch("src.banking.service.rate_limit_check", return_value=False):
+    with patch("savingstracker.banking.service.rate_limit_check", return_value=False):
         ok_rl, msg_rl, _ = await sync_bank_connection(async_session, conn.id, "1234")
         assert ok_rl is False
         assert "Rate limit" in msg_rl
@@ -91,16 +91,16 @@ async def test_create_and_sync_bank_connection(async_session: AsyncSession):
         RawTransaction(transaction_date=date.today(), value_date=date.today(), amount=Decimal("100.00"), description="Test deposit")
     ]
 
-    with patch("src.banking.service.FinTSAdapter", return_value=mock_adapter), \
-         patch("src.banking.service.rate_limit_check", return_value=True):
+    with patch("savingstracker.banking.service.FinTSAdapter", return_value=mock_adapter), \
+         patch("savingstracker.banking.service.rate_limit_check", return_value=True):
         ok_s, msg_s, _ = await sync_bank_connection(async_session, conn.id, "1234")
         assert ok_s is True
 
     # Test TAN flow
     mock_adapter_tan = AsyncMock()
     mock_adapter_tan.connect.return_value = AuthResult(success=True, requires_tan=True, session_data={"client": MagicMock()})
-    with patch("src.banking.service.FinTSAdapter", return_value=mock_adapter_tan), \
-         patch("src.banking.service.rate_limit_check", return_value=True):
+    with patch("savingstracker.banking.service.FinTSAdapter", return_value=mock_adapter_tan), \
+         patch("savingstracker.banking.service.rate_limit_check", return_value=True):
         ok_t, msg_t, auth_t = await sync_bank_connection(async_session, conn.id, "1234")
         assert ok_t is True
         assert auth_t.requires_tan is True
@@ -108,7 +108,7 @@ async def test_create_and_sync_bank_connection(async_session: AsyncSession):
     # Complete TAN sync
     mock_adapter_tan.handle_tan.return_value = AuthResult(success=True, session_data={"client": MagicMock()})
     mock_adapter_tan.fetch_accounts.return_value = []
-    with patch("src.banking.service.FinTSAdapter", return_value=mock_adapter_tan):
+    with patch("savingstracker.banking.service.FinTSAdapter", return_value=mock_adapter_tan):
         ok_tan_c, msg_tan_c = await complete_tan_sync(async_session, conn.id, {"client": MagicMock()}, "999999")
         assert ok_tan_c is True
         assert "new transactions" in msg_tan_c
@@ -207,7 +207,7 @@ def test_submit_tan_polls_decoupled_until_confirmed():
     client.send_tan.side_effect = [pending, pending, "ok"]
 
     with patch("fints.client.NeedTANResponse", FakeNeedTAN), \
-         patch("src.banking.adapters.fints_adapter.time.sleep"):
+         patch("savingstracker.banking.adapters.fints_adapter.time.sleep"):
         adapter._submit_tan(client, pending, "", True)
 
     assert client.send_tan.call_count == 3
@@ -229,7 +229,7 @@ def test_submit_tan_marks_empty_tan_as_decoupled():
 
 
 def test_friendly_tan_error_rewrites_bpd_message():
-    from src.banking.adapters.fints_adapter import _friendly_tan_error
+    from savingstracker.banking.adapters.fints_adapter import _friendly_tan_error
 
     msg = _friendly_tan_error(
         Exception(
@@ -285,8 +285,8 @@ async def test_stored_pin_and_household_sync_flow(async_session: AsyncSession):
     mock_adapter.connect.return_value = AuthResult(
         success=True, requires_tan=True, session_data={"client": MagicMock()}
     )
-    with patch("src.banking.service.FinTSAdapter", return_value=mock_adapter), patch(
-        "src.banking.service.rate_limit_check", return_value=True
+    with patch("savingstracker.banking.service.FinTSAdapter", return_value=mock_adapter), patch(
+        "savingstracker.banking.service.rate_limit_check", return_value=True
     ):
         waiting = await start_household_sync(async_session, user.id)
     assert waiting["status"] == "needs_approval"
@@ -297,7 +297,7 @@ async def test_stored_pin_and_household_sync_flow(async_session: AsyncSession):
     )
     mock_adapter.fetch_accounts.return_value = []
     mock_adapter.fetch_transactions.return_value = []
-    with patch("src.banking.service.FinTSAdapter", return_value=mock_adapter):
+    with patch("savingstracker.banking.service.FinTSAdapter", return_value=mock_adapter):
         done = await confirm_household_sync(async_session, user.id)
     assert done["status"] == "synced"
     assert (await confirm_household_sync(async_session, user.id))["status"] == "idle"

@@ -8,28 +8,32 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
-import src.scheduler.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.celery_app import celery_app
-from src.core.base_model import Base
-from src.scheduler.tasks import (
+import savingstracker.accounts.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
+import savingstracker.scheduler.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.celery_app import celery_app
+from savingstracker.core.base_model import Base
+from savingstracker.scheduler.tasks import (
     check_stale_connections,
     generate_all_monthly_reports,
     generate_user_monthly_report,
 )
-from src.telegram_bot.handlers.balance import balance_handler
-from src.telegram_bot.handlers.common import parse_id_set
-from src.telegram_bot.handlers.kpis import kpis_handler, newkpi_handler
-from src.telegram_bot.handlers.projections import projection_handler
-from src.telegram_bot.handlers.start import help_handler, start_handler
-from src.telegram_bot.handlers.sync import format_sync_result, sync_handler, syncconfirm_handler
-from src.users.service import get_or_create_user_by_telegram_id
+from savingstracker.telegram_bot.handlers.balance import balance_handler
+from savingstracker.telegram_bot.handlers.common import parse_id_set
+from savingstracker.telegram_bot.handlers.kpis import kpis_handler, newkpi_handler
+from savingstracker.telegram_bot.handlers.projections import projection_handler
+from savingstracker.telegram_bot.handlers.start import help_handler, start_handler
+from savingstracker.telegram_bot.handlers.sync import (
+    format_sync_result,
+    sync_handler,
+    syncconfirm_handler,
+)
+from savingstracker.users.service import get_or_create_user_by_telegram_id
 
 
 @pytest.fixture
@@ -67,11 +71,11 @@ async def test_telegram_all_handlers(async_session: AsyncSession):
     async def mock_standalone():
         yield async_session
 
-    with patch("src.telegram_bot.handlers.start.get_standalone_session", side_effect=mock_standalone), \
-         patch("src.telegram_bot.handlers.common.get_standalone_session", side_effect=mock_standalone), \
-         patch("src.telegram_bot.handlers.kpis.get_standalone_session", side_effect=mock_standalone), \
-         patch("src.telegram_bot.handlers.projections.get_standalone_session", side_effect=mock_standalone), \
-         patch("src.telegram_bot.handlers.balance.get_standalone_session", side_effect=mock_standalone):
+    with patch("savingstracker.telegram_bot.handlers.start.get_standalone_session", side_effect=mock_standalone), \
+         patch("savingstracker.telegram_bot.handlers.common.get_standalone_session", side_effect=mock_standalone), \
+         patch("savingstracker.telegram_bot.handlers.kpis.get_standalone_session", side_effect=mock_standalone), \
+         patch("savingstracker.telegram_bot.handlers.projections.get_standalone_session", side_effect=mock_standalone), \
+         patch("savingstracker.telegram_bot.handlers.balance.get_standalone_session", side_effect=mock_standalone):
 
         # /start
         await start_handler(update, context)
@@ -122,14 +126,14 @@ async def test_sync_handlers(async_session: AsyncSession):
         yield async_session
 
     with (
-        patch("src.telegram_bot.handlers.sync.require_linked_user", AsyncMock(return_value=user)),
-        patch("src.telegram_bot.handlers.sync.get_standalone_session", side_effect=mock_standalone),
+        patch("savingstracker.telegram_bot.handlers.sync.require_linked_user", AsyncMock(return_value=user)),
+        patch("savingstracker.telegram_bot.handlers.sync.get_standalone_session", side_effect=mock_standalone),
         patch(
-            "src.telegram_bot.handlers.sync.start_household_sync",
+            "savingstracker.telegram_bot.handlers.sync.start_household_sync",
             AsyncMock(return_value={"status": "needs_approval", "bank": "DKB"}),
         ),
         patch(
-            "src.telegram_bot.handlers.sync.confirm_household_sync",
+            "savingstracker.telegram_bot.handlers.sync.confirm_household_sync",
             AsyncMock(return_value={"status": "synced", "message": "Sync completed."}),
         ),
     ):
@@ -150,7 +154,7 @@ def test_parse_id_set():
 
 @pytest.mark.asyncio
 async def test_unlinked_private_chat_is_denied(async_session: AsyncSession):
-    from src.telegram_bot.handlers.chat import chat_handler
+    from savingstracker.telegram_bot.handlers.chat import chat_handler
 
     update = MagicMock()
     update.effective_user = MagicMock()
@@ -170,11 +174,11 @@ async def test_unlinked_private_chat_is_denied(async_session: AsyncSession):
 
     with (
         patch(
-            "src.telegram_bot.handlers.common.get_standalone_session",
+            "savingstracker.telegram_bot.handlers.common.get_standalone_session",
             side_effect=mock_standalone,
         ),
-        patch("src.telegram_bot.handlers.chat.run_agent", run_agent),
-        patch("src.users.credentials.settings.openrouter_api_key", "sk-test"),
+        patch("savingstracker.telegram_bot.handlers.chat.run_agent", run_agent),
+        patch("savingstracker.users.credentials.settings.openrouter_api_key", "sk-test"),
     ):
         await chat_handler(update, MagicMock())
 
@@ -184,7 +188,7 @@ async def test_unlinked_private_chat_is_denied(async_session: AsyncSession):
 
 
 def test_telegram_link_code_roundtrip():
-    from src.telegram_bot.linking import consume_link_code, create_link_code
+    from savingstracker.telegram_bot.linking import consume_link_code, create_link_code
 
     user_id = uuid.uuid4()
     entry = create_link_code(user_id)
@@ -195,7 +199,7 @@ def test_telegram_link_code_roundtrip():
 
 @pytest.mark.asyncio
 async def test_start_without_link_asks_to_connect(async_session: AsyncSession):
-    from src.users.service import get_or_create_default_user
+    from savingstracker.users.service import get_or_create_default_user
 
     await get_or_create_default_user(async_session)
 
@@ -214,7 +218,7 @@ async def test_start_without_link_asks_to_connect(async_session: AsyncSession):
     async def mock_standalone():
         yield async_session
 
-    with patch("src.telegram_bot.handlers.start.get_standalone_session", side_effect=mock_standalone):
+    with patch("savingstracker.telegram_bot.handlers.start.get_standalone_session", side_effect=mock_standalone):
         await start_handler(update, context)
 
     text = reply_mock.call_args.args[0]
@@ -237,8 +241,8 @@ async def test_celery_task_wrapper_execution(async_session: AsyncSession):
     async def run_coro(coro):
         await coro
 
-    with patch("src.scheduler.tasks.get_standalone_session", side_effect=mock_standalone), \
-         patch("src.scheduler.tasks.generate_user_monthly_report.delay"), \
+    with patch("savingstracker.scheduler.tasks.get_standalone_session", side_effect=mock_standalone), \
+         patch("savingstracker.scheduler.tasks.generate_user_monthly_report.delay"), \
          patch("asyncio.run", side_effect=lambda c: asyncio.create_task(c)):
 
         generate_all_monthly_reports.run()

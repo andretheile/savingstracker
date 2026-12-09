@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.projections.engine import compute_full_projection, project_future_value
+from savingstracker.projections.engine import compute_full_projection, project_future_value
 
 
 def test_project_future_value_zero_growth():

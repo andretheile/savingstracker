@@ -52,7 +52,7 @@ services:
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       DEBUG: "false"
-    command: python -m src.main
+    command: python -m savingstracker.main
     restart: unless-stopped
     networks:
       - default
@@ -90,7 +90,7 @@ services:
       FINTS_PRODUCT_ID: ${FINTS_PRODUCT_ID:-}
       ENCRYPTION_KEY: ${ENCRYPTION_KEY}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    command: celery -A src.celery_app worker --loglevel=info --concurrency=2
+    command: celery -A savingstracker.celery_app worker --loglevel=info --concurrency=2
     restart: unless-stopped
 
   beat:
@@ -105,7 +105,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://savingstracker:${DB_PASSWORD}@db:5432/savingstracker
       REDIS_URL: redis://redis:6379/0
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-    command: celery -A src.celery_app beat --loglevel=info
+    command: celery -A savingstracker.celery_app beat --loglevel=info
     restart: unless-stopped
 
 volumes:

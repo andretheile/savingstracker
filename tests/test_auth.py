@@ -6,28 +6,28 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.auth.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.accounts.service import create_account
-from src.auth.dependencies import get_current_user, require_login
-from src.auth.service import (
+import savingstracker.accounts.models  # noqa
+import savingstracker.auth.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.accounts.service import create_account
+from savingstracker.auth.dependencies import get_current_user, require_login
+from savingstracker.auth.service import (
     AuthDeniedError,
     create_household_invite,
     delete_household,
     resolve_google_user,
 )
-from src.config import settings
-from src.core.base_model import Base
-from src.core.dependencies import get_db
-from src.main import app
-from src.users.models import User
-from src.users.service import get_or_create_default_user, get_user_by_id
+from savingstracker.config import settings
+from savingstracker.core.base_model import Base
+from savingstracker.core.dependencies import get_db
+from savingstracker.main import app
+from savingstracker.users.models import User
+from savingstracker.users.service import get_or_create_default_user, get_user_by_id
 
 
 @pytest.fixture

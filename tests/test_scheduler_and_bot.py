@@ -6,19 +6,19 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
-import src.scheduler.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.core.base_model import Base
-from src.scheduler.monthly_report import build_monthly_report_payload
-from src.seed import run_seed
-from src.telegram_bot.bot import create_telegram_bot
-from src.users.service import get_or_create_user_by_telegram_id
+import savingstracker.accounts.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
+import savingstracker.scheduler.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.core.base_model import Base
+from savingstracker.scheduler.monthly_report import build_monthly_report_payload
+from savingstracker.seed import run_seed
+from savingstracker.telegram_bot.bot import create_telegram_bot
+from savingstracker.users.service import get_or_create_user_by_telegram_id
 
 
 @pytest.fixture
@@ -51,17 +51,17 @@ async def test_seed_demo_data_script(async_session: AsyncSession):
         async def __aexit__(self, exc_type, exc_val, exc_tb):
             pass
 
-    with patch("src.seed.get_standalone_session", return_value=DummyCtx()):
+    with patch("savingstracker.seed.get_standalone_session", return_value=DummyCtx()):
         await run_seed()
 
 
 def test_telegram_bot_factory():
     # Token set
-    with patch("src.telegram_bot.bot.settings.telegram_bot_token", "123456789:TestToken"):
+    with patch("savingstracker.telegram_bot.bot.settings.telegram_bot_token", "123456789:TestToken"):
         bot_app = create_telegram_bot()
         assert bot_app is not None
 
     # Token empty
-    with patch("src.telegram_bot.bot.settings.telegram_bot_token", ""):
+    with patch("savingstracker.telegram_bot.bot.settings.telegram_bot_token", ""):
         bot_app_none = create_telegram_bot()
         assert bot_app_none is None

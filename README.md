@@ -171,6 +171,29 @@ Variables include `total_income`, `total_expense`, `net_cashflow`, `days_in_peri
 
 ---
 
+## Python package & Tilee integration
+
+`savingstracker` builds as a standard Python package (`uv_build`) with a wheels-only core install for headless sync and dashboards such as [Tilee](https://github.com/andretheile/tilee):
+
+```bash
+pip install savingstracker          # core: `savingstracker db ...` and `savingstracker sync ...` (wheels only)
+pip install "savingstracker[all]"   # full web API, Celery worker, and Telegram bot
+```
+
+Packaged SQL migrations (`savingstracker.migrations`) and the runtime contract (`savingstracker/contract.toml`) ship inside the wheel. Database connections preserve `PGOPTIONS` (such as `-c search_path=<schema>`) and `SAVINGSTRACKER_DATABASE_SCHEMA`, so migrations and sync run cleanly under a plain single-schema PostgreSQL role.
+
+```bash
+savingstracker db migrate --json
+savingstracker db status --json
+savingstracker sync login --json              # exit 0 = signed in, exit 3 = TAN / app approval needed
+savingstracker sync login --code OK --json    # resume after DKB app approval (or pass TAN code)
+savingstracker sync once --json               # incremental refresh + classification + live balances
+savingstracker sync backfill --since 2025-01-01 --json
+savingstracker sync status --json             # read-only Postgres + state-dir report (no network)
+```
+
+---
+
 ## Tests
 
 ```bash

@@ -8,19 +8,19 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-import src.accounts.models  # noqa
-import src.auth.models  # noqa
-import src.banking.models  # noqa
-import src.classification.models  # noqa
-import src.kpis.models  # noqa
-import src.projections.models  # noqa
-import src.transactions.models  # noqa
-import src.users.models  # noqa
-from src.auth.dependencies import get_current_user, require_login
-from src.core.base_model import Base
-from src.core.dependencies import get_db
-from src.main import app
-from src.users.service import get_or_create_default_user
+import savingstracker.accounts.models  # noqa
+import savingstracker.auth.models  # noqa
+import savingstracker.banking.models  # noqa
+import savingstracker.classification.models  # noqa
+import savingstracker.kpis.models  # noqa
+import savingstracker.projections.models  # noqa
+import savingstracker.transactions.models  # noqa
+import savingstracker.users.models  # noqa
+from savingstracker.auth.dependencies import get_current_user, require_login
+from savingstracker.core.base_model import Base
+from savingstracker.core.dependencies import get_db
+from savingstracker.main import app
+from savingstracker.users.service import get_or_create_default_user
 
 
 @pytest.fixture
@@ -152,8 +152,8 @@ async def test_transactions_router(client: AsyncClient, household_user):
 async def test_patch_category_learns_rule_for_sibling_bookings(
     client: AsyncClient, async_session: AsyncSession, household_user
 ):
-    from src.classification.models import Category, ClassificationRule
-    from src.classification.service import seed_default_categories
+    from savingstracker.classification.models import Category, ClassificationRule
+    from savingstracker.classification.service import seed_default_categories
 
     await seed_default_categories(async_session)
     await async_session.commit()
@@ -330,8 +330,8 @@ async def test_register_depot_iban(client: AsyncClient):
 
 @pytest.mark.asyncio
 async def test_connect_stores_credentials_when_tan_required(client: AsyncClient):
-    from src.banking.adapters.base import AuthResult
-    from src.banking.adapters.fints_adapter import FinTSAdapter
+    from savingstracker.banking.adapters.base import AuthResult
+    from savingstracker.banking.adapters.fints_adapter import FinTSAdapter
 
     auth = AuthResult(
         success=True,
@@ -340,7 +340,7 @@ async def test_connect_stores_credentials_when_tan_required(client: AsyncClient)
         tan_type="pushTAN / App Approval",
         session_data={"client": object(), "decoupled": True},
     )
-    with patch("src.banking.router.FinTSAdapter") as adapter_cls:
+    with patch("savingstracker.banking.router.FinTSAdapter") as adapter_cls:
         adapter = adapter_cls.return_value
         adapter.connect = AsyncMock(return_value=auth)
         adapter._resolve_url = FinTSAdapter()._resolve_url
@@ -375,13 +375,13 @@ async def test_banking_sync_endpoints(client: AsyncClient):
     confirm = AsyncMock(
         return_value={"status": "synced", "bank": "DKB", "message": "Sync completed."}
     )
-    with patch("src.banking.router.start_household_sync", start):
+    with patch("savingstracker.banking.router.start_household_sync", start):
         waiting = await client.post("/api/banking/sync")
     assert waiting.status_code == 200
     assert waiting.json()["status"] == "needs_approval"
     start.assert_awaited_once()
 
-    with patch("src.banking.router.confirm_household_sync", confirm):
+    with patch("savingstracker.banking.router.confirm_household_sync", confirm):
         done = await client.post("/api/banking/sync/confirm")
     assert done.status_code == 200
     assert done.json()["status"] == "synced"

@@ -7,9 +7,39 @@ on:
     branches: [ main ]
 
 jobs:
+  wheel:
+    name: Verify Core Wheel (wheels-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Build core wheel and verify wheels-only install
+        run: |
+          uv build --wheel --out-dir /tmp/st-dist
+          uv venv /tmp/st-core --python 3.12
+          uv pip install --python /tmp/st-core/bin/python --only-binary :all: /tmp/st-dist/*.whl
+          /tmp/st-core/bin/savingstracker db --help > /dev/null
+          /tmp/st-core/bin/savingstracker sync --help > /dev/null
+          /tmp/st-core/bin/python -I - <<'EOF'
+          import importlib.resources, importlib.util, tomllib
+          from savingstracker import migrate
+          migs = migrate.discover()
+          assert migs and migs[0].version == 1
+          contract = tomllib.loads(
+              importlib.resources.files("savingstracker").joinpath("contract.toml").read_text("utf-8")
+          )
+          assert contract["schema_version"] == 1
+          assert contract["network"]["protocol"] == "https"
+          for heavy in ("fastapi", "celery", "telegram", "redis"):
+              assert importlib.util.find_spec(heavy) is None, f"heavy extra {heavy} leaked into core"
+          EOF
+
   test:
     name: Run Unit & Service Integration Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -44,8 +74,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e .[dev]
-          pip install pytest-cov aiosqlite greenlet
+          pip install -e ".[dev]"
 
       - name: Run Ruff Linter
         run: |
@@ -53,11 +82,12 @@ jobs:
 
       - name: Execute Pytest with Coverage
         env:
+          SAVINGSTRACKER_TEST_ADMIN_URL: postgresql://savingstracker:changeme@localhost:5432/savingstracker
           DATABASE_URL: postgresql+asyncpg://savingstracker:changeme@localhost:5432/savingstracker
           REDIS_URL: redis://localhost:6379/0
           ENCRYPTION_KEY: u6Z...=
         run: |
-          pytest --cov=src --cov-report=xml --cov-report=term-missing tests/
+          pytest --cov=savingstracker --cov-report=xml --cov-report=term-missing tests/
 
       - name: Upload Coverage to Summary
         uses: actions/upload-artifact@v4

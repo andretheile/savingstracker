@@ -393,6 +393,55 @@ def test_rule_value_from_transaction_strips_iban_and_noise():
     assert rule_value_from_transaction(search_hint="fressnapf") == "fressnapf"
 
 
+@pytest.mark.parametrize(
+    ("counterparty", "description", "expected"),
+    [
+        # Separators stay as the bank wrote them (was "CAFE GUSTAV STUTTGART" → never matched).
+        ("", "CAFE.GUSTAV/STUTTGART/DE", "CAFE.GUSTAV/STUTTGART"),
+        ("", "HM.COM/Hamburg", "HM.COM/Hamburg"),
+        # Stop words and " - " between distinctive words are kept, not dropped.
+        (
+            "Bundesagentur fur Arbeit - Familienkasse",
+            "Kindergeld",
+            "Bundesagentur fur Arbeit - Familienkasse",
+        ),
+        # Legal forms and IBANs are skipped; the phrase ends before trailing noise.
+        ("DE36120300009999999999ACME Industries GmbH", "Gehalt", "ACME Industries"),
+        # Bare numbers end a phrase instead of being silently removed from the middle.
+        ("", "REWE 4711 SAGT DANKE", "REWE"),
+        # Falls back to the description when the counterparty is only boilerplate.
+        ("VISA Debitkartenumsatz", "Peter.Pane//Stuttgart", "Peter.Pane//Stuttgart"),
+        # A short word glued to the next one by a separator is kept at the start.
+        ("", "C&A-Online Bestellung 12345", "C&A-Online Bestellung"),
+    ],
+)
+def test_learned_rule_value_is_real_substring(counterparty, description, expected):
+    from savingstracker.classification.models import ClassificationRule
+    from savingstracker.classification.service import _matches, rule_value_from_transaction
+
+    tx = Transaction(
+        account_id=uuid.uuid4(),
+        transaction_date=date.today(),
+        amount=-9.5,
+        description=description,
+        counterparty=counterparty,
+        reference="",
+    )
+    value = rule_value_from_transaction(tx)
+    assert value == expected
+    rule = ClassificationRule(field="any", operator="contains", value=value)
+    assert _matches(tx, rule)
+
+
+def test_distinctive_phrase_caps_length_but_stays_substring():
+    from savingstracker.classification.service import _distinctive_phrase
+
+    text = "Verylongmerchantname" * 3 + ".Anotherlongword.Thirdword"
+    phrase = _distinctive_phrase(text)
+    assert 0 < len(phrase) <= 80
+    assert phrase in text
+
+
 @pytest.mark.asyncio
 async def test_manual_salary_label_learns_employer_rule(async_session: AsyncSession):
     from savingstracker.accounts.service import create_account

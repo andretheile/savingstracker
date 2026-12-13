@@ -186,10 +186,10 @@ Packaged SQL migrations (`savingstracker.migrations`) and the runtime contract (
 savingstracker db migrate --json
 savingstracker db status --json
 savingstracker sync login --json              # exit 0 = signed in, exit 3 = TAN / app approval needed
-savingstracker sync login --code OK --json    # resume after DKB app approval (or pass TAN code)
-savingstracker sync once --json               # incremental refresh + classification + live balances
-savingstracker sync backfill --since 2025-01-01 --json
-savingstracker sync status --json             # read-only Postgres + state-dir report (no network)
+echo OK | savingstracker sync login --code - --json  # resume via stdin after DKB app approval (or TAN)
+savingstracker sync once --budget-s 25 --json # incremental refresh + classification + live balances
+savingstracker sync backfill --since 2025-01-01 --json  # NDJSON progress + summary
+savingstracker sync status --json             # read-only Postgres + token-dir report (no network)
 ```
 
 ---

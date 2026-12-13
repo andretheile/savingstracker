@@ -6,10 +6,11 @@ schema_version = 1
 
 [package]
 name = "savingstracker"
-extra = "core" # default install covers `savingstracker db ...` and `savingstracker sync ...` (wheels only)
+extra = "core" # default install (`pip install savingstracker`) covers `db` and `sync` (wheels only)
 
 [network]
-# Exact HTTPS FinTS/HBCI endpoints reached by `savingstracker sync` (via python-fints). No plain HTTP.
+# Exact HTTPS FinTS/HBCI endpoints reached by `savingstracker sync` (via python-fints / requests).
+# No plain HTTP.
 protocol = "https"
 hosts = [
     "fints.dkb.de",
@@ -19,6 +20,8 @@ hosts = [
     "fints.commerzbank.de",
     "hbci-01.hypovereinsbank.de",
 ]
+honours_proxy_env = true # HTTPS_PROXY, HTTP_PROXY, NO_PROXY
+honours_ca_env = true    # REQUESTS_CA_BUNDLE, SSL_CERT_FILE
 
 [secrets]
 # Environment variables read during sign-in and FinTS sync; never stored in database tables by the CLI.
@@ -31,15 +34,28 @@ optional_env = [
     "FINTS_PRODUCT_ID",
     "SAVINGSTRACKER_FINTS_URL",
 ]
-# FinTS dialog/system state lives inside SAVINGSTRACKER_STATE_DIR (dir mode 0700, files mode 0600).
-# Neither file stores the bank PIN.
+# FinTS dialog/system state lives inside SAVINGSTRACKER_TOKEN_DIR (dir mode 0700, files mode 0600).
+# Neither file stores the bank PIN. `fints_state.bin` omits private account lists and is zlib-compressed
+# when smaller so it stays well below 8 KB.
 outputs = [
-    { path = "$SAVINGSTRACKER_STATE_DIR/fints_state.bin", purpose = "Serialized FinTS client state (system_id, BPD, UPD) refreshed on each session", mode = "0600", persistent = true },
-    { path = "$SAVINGSTRACKER_STATE_DIR/tan_pending.json", purpose = "Temporary paused FinTS dialog between step 1 and `--code` / `--confirm` (deleted on completion, 15m TTL)", mode = "0600", persistent = false },
+    { path = "$SAVINGSTRACKER_TOKEN_DIR/fints_state.bin", purpose = "Compressed FinTS client state (system_id, BPD, UPD) refreshed on each session", mode = "0600", persistent = true },
+    { path = "$SAVINGSTRACKER_TOKEN_DIR/tan_pending.json", purpose = "Temporary paused FinTS dialog between step 1 and `--code -` (deleted on completion, 15m TTL)", mode = "0600", persistent = false },
+]
+
+[settings]
+# By default, pydantic-settings reads `.env` from the current working directory if present.
+# Set SAVINGSTRACKER_NO_DOTENV=1 in managed/container runs to ignore any `.env` file on disk.
+dotenv_behavior = "reads .env from the working directory by default; set SAVINGSTRACKER_NO_DOTENV=1 to disable"
+no_dotenv_env = "SAVINGSTRACKER_NO_DOTENV"
+optional = [
+    { env = "SAVINGSTRACKER_NO_DOTENV", default = "0", type = "bool", description = "Set to 1/true to ignore any .env file in the working directory." },
+    { env = "FINTS_PRODUCT_ID", default = "", type = "string", description = "Registered FinTS product ID (falls back to DKB-accepted public ID if unset)." },
+    { env = "SAVINGSTRACKER_FINTS_URL", default = "", type = "url", description = "Override FinTS endpoint URL (auto-resolved from SAVINGSTRACKER_BANK_BLZ when unset)." },
 ]
 
 [database]
-# Database connection comes from SAVINGSTRACKER_DATABASE_URL (falls back to DATABASE_URL).
+# Database connection comes from SAVINGSTRACKER_DATABASE_URL (falls back to DATABASE_URL),
+# supporting both TCP and Unix-socket URLs (e.g. `postgresql:///board?host=%2Frun%2Fboard%2Fdb`).
 # Target schema is preserved from PGOPTIONS (e.g. `-c search_path=<schema>`), URL `options=`,
 # or SAVINGSTRACKER_DATABASE_SCHEMA. Migrations succeed as a plain role owning one schema with
 # no CREATE privilege on `public`.
@@ -47,6 +63,7 @@ env = ["SAVINGSTRACKER_DATABASE_URL"]
 fallback_env = ["DATABASE_URL"]
 schema_env = ["PGOPTIONS", "SAVINGSTRACKER_DATABASE_SCHEMA"]
 migrate = ["savingstracker", "db", "migrate", "--json"]
+migrate_idempotent = true
 status = ["savingstracker", "db", "status", "--json"]
 
 # Stable read surface for dashboards (all timestamps UTC; monetary amounts in account currency).
@@ -68,25 +85,125 @@ tables = [
     "sync_state",           # JSONB bookkeeping (sync_status, bank_auth, backfill progress)
 ]
 
-[commands]
-# Two-step non-interactive login (exit 0 = signed in, exit 3 = mfa_required, exit 1 = error).
-# For DKB decoupled app approval, approve in the banking app and pass `--code OK` (or `--confirm`).
-login_start = ["savingstracker", "sync", "login", "--json"]
-login_code = ["savingstracker", "sync", "login", "--code", "{code}", "--json"]
+[database.view_columns]
+# Private/personal columns (must not be shared publicly by default):
+# - account_balances: `iban`
+# - transactions_enriched: `account_iban`, `description`, `counterparty`, `reference`
+account_balances = [
+    "id",
+    "user_id",
+    "name",
+    "iban", # private
+    "currency",
+    "include_in_household",
+    "is_depot",
+    "is_active",
+    "initial_balance",
+    "balance",
+    "transaction_count",
+    "last_transaction_date",
+]
+transactions_enriched = [
+    "id",
+    "account_id",
+    "user_id",
+    "account_name",
+    "account_iban", # private
+    "currency",
+    "include_in_household",
+    "is_depot",
+    "transaction_date",
+    "value_date",
+    "amount",
+    "description",  # private
+    "counterparty", # private
+    "reference",    # private
+    "category_id",
+    "category_name",
+    "category_icon",
+    "category_direction",
+    "is_manually_classified",
+    "exclude_from_totals",
+    "created_at",
+]
+monthly_cashflow = [
+    "user_id",
+    "month",
+    "total_income",
+    "total_expense",
+    "net_cashflow",
+    "savings_rate_pct",
+    "transaction_count",
+]
 
-# Incremental refresh pass (~5-20 s steady state, inside a 60 s refresh budget; handles SIGTERM
-# cooperatively between accounts). Exits 3 (`mfa_required`) and pauses the FinTS dialog if the
-# bank requires decoupled app approval or a TAN.
-sync_once = ["savingstracker", "sync", "once", "--json"]
-sync_once_budget_s = 60
+[database.private_columns]
+account_balances = ["iban"]
+transactions_enriched = ["account_iban", "description", "counterparty", "reference"]
+monthly_cashflow = []
+
+[commands]
+# Two-step non-interactive login:
+# - login_start: exit 0 = signed in, 3 = mfa_required, 4 = auth_required, 75 = rate_limited, 1 = error
+# - login_code: reads one line from stdin (`--code -`) so the TAN never appears in argv.
+#   For DKB decoupled app approval, approve in the banking app and pass `OK` on stdin.
+login_start = ["savingstracker", "sync", "login", "--json"]
+login_code = ["savingstracker", "sync", "login", "--code", "-", "--json"]
+login_code_stdin = "one line containing the TAN code or OK/ok after decoupled banking-app approval (surrounding whitespace ignored)"
+login_code_pattern = "^([0-9]{4,12}|OK|ok)$"
+
+# Incremental refresh pass (~5-20 s steady state). `--budget-s 25` checks remaining time between
+# accounts (keeping a 10 s reserve for an in-flight FinTS call) so a Tilee 60 s refresh window
+# finishes deterministically. Exits 3 (`mfa_required`) and pauses the FinTS dialog if the bank
+# requires decoupled app approval or a TAN, or 5 (`busy`) if another sync holds the lock.
+sync_once = ["savingstracker", "sync", "once", "--budget-s", "25", "--json"]
+sync_once_budget_s = 25
 
 # Resumable historical import across accounts (progress saved in sync_state).
+# With `--json`, streams NDJSON progress lines (`{"progress": 0.5, "note": "account 1/2"}`)
+# followed by a single-line summary containing `"finished": true|false`. Exits 3 if stopped
+# before finishing (re-run the same command to resume).
 backfill = ["savingstracker", "sync", "backfill", "--since", "{since}", "--json"]
+backfill_timeout_s = 600
+backfill_progress = "ndjson"
 
-# Read-only status report from Postgres and state directory (makes no bank network calls).
+# Read-only status report from Postgres and token directory (makes no bank network calls).
 status = ["savingstracker", "sync", "status", "--json"]
 
+[commands.exit_codes]
+ok = 0
+error = 1
+usage = 2
+mfa_required = 3  # login/sync waiting for TAN or decoupled app approval; or backfill stopped before finishing
+auth_required = 4 # bank credentials missing, rejected, or session invalid; run login again
+busy = 5          # another `sync once` or `backfill` holds the Postgres advisory lock
+rate_limited = 75 # bank HTTP 429 / rate limit; retry later
+
+[commands.exit_codes_by_command]
+login_start = [0, 1, 2, 3, 4, 75]
+login_code = [0, 1, 2, 3, 4, 75]
+sync_once = [0, 1, 2, 3, 4, 5, 75]
+backfill = [0, 1, 2, 3, 4, 5, 75]
+status = [0, 1, 2]
+
+[commands.status_schema]
+bank_blz = "string | null"
+bank_name = "string"
+fints_url = "string"
+has_credentials = "bool"
+has_fints_state = "bool"
+tan_pending = "bool"
+tan_pending_kind = "string | null"
+tan_pending_decoupled = "bool | null"
+auth = "object"
+sync = "object"
+backfill = "object"
+accounts_count = "int"
+transactions_count = "int"
+latest_transaction_date = "YYYY-MM-DD | null"
+
 [disk]
-state_dir_env = "SAVINGSTRACKER_STATE_DIR"
-state_dir_approx_bytes = 32768 # ~8-32 KB for fints_state.bin (+ transient tan_pending.json)
+token_dir_env = "SAVINGSTRACKER_TOKEN_DIR"
+# Compressed FinTS state (system_id, BPD, UPD without private account lists), typically ~2-4 KB
+# (well under 8 KB); tan_pending.json is transient during two-step sign-in (15m TTL).
+token_dir_approx_bytes = 4096
 db_bytes_per_1000_tx = 1048576 # ~1 MB in Postgres per 1,000 transactions + indexes

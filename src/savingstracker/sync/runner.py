@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -34,8 +35,8 @@ from savingstracker.classification.service import (
     reclassify_user_transactions,
     seed_default_categories,
 )
-from savingstracker.config import ConfigError, get_settings
-from savingstracker.core.database import open_cli_session
+from savingstracker.config import get_settings
+from savingstracker.core.database import import_all_models, open_cli_session
 from savingstracker.kpis.service import ensure_builtin_kpis_seeded
 from savingstracker.sync import state as st
 from savingstracker.transactions.models import Transaction
@@ -57,18 +58,71 @@ KNOWN_BANK_NAMES: dict[str, str] = {
     "70020270": "HypoVereinsbank",
 }
 
+_AUTH_ERROR_MARKERS = (
+    "9910",
+    "9930",
+    "9931",
+    "9942",
+    "pin falsch",
+    "pin ungültig",
+    "pin ungueltig",
+    "anmeldung fehlgeschlagen",
+    "zugang gesperrt",
+    "invalid credentials",
+    "unauthorized",
+    "http 401",
+    "401 client error",
+    "http 403",
+    "403 client error",
+)
+
+_RATE_LIMIT_MARKERS = (
+    "429",
+    "too many requests",
+    "rate limit",
+    "rate-limit",
+    "zu viele anfragen",
+)
+
 
 class SyncError(RuntimeError):
-    """FinTS connection or sync pass failed."""
+    """FinTS connection, persistence, or sync pass failed (exit 1)."""
+
+    error_kind = "error"
+
+
+class AuthRequiredError(SyncError):
+    """Bank credentials missing, rejected, or session expired — login required (exit 4)."""
+
+    error_kind = "auth"
+
+
+class RateLimitedError(SyncError):
+    """Bank returned HTTP 429 or throttled the connection — retry later (exit 75)."""
+
+    error_kind = "rate_limit"
 
 
 class TanRequiredError(RuntimeError):
-    """Bank requested a TAN or decoupled app approval; dialog paused in state_dir."""
+    """Bank requested a TAN or decoupled app approval; dialog paused in token_dir (exit 3)."""
 
     def __init__(self, message: str, *, challenge: str = "", decoupled: bool = False) -> None:
         super().__init__(message)
         self.challenge = challenge
         self.decoupled = decoupled
+
+
+def _classify_exception(exc: Exception, *, prefix: str, friendly: str | None = None) -> SyncError:
+    """Map an arbitrary exception to AuthRequiredError, RateLimitedError, or SyncError."""
+    if isinstance(exc, (AuthRequiredError, RateLimitedError, SyncError)):
+        return exc
+    detail = friendly if friendly is not None else str(exc)
+    lowered = detail.lower()
+    if any(marker in lowered for marker in _RATE_LIMIT_MARKERS):
+        return RateLimitedError(f"{prefix}: {detail}")
+    if any(marker in lowered for marker in _AUTH_ERROR_MARKERS):
+        return AuthRequiredError(f"{prefix}: {detail}")
+    return SyncError(f"{prefix}: {detail}")
 
 
 @dataclass(frozen=True)
@@ -83,6 +137,10 @@ class SyncConfig:
     database_url: str = ""
 
     @property
+    def token_dir(self) -> Path:
+        return self.state_dir
+
+    @property
     def has_credentials(self) -> bool:
         return bool(self.bank_blz and self.bank_login and self.bank_pin)
 
@@ -95,7 +153,7 @@ class SyncConfig:
         if not self.bank_pin:
             missing.append("SAVINGSTRACKER_BANK_PIN")
         if missing:
-            raise ConfigError(
+            raise AuthRequiredError(
                 f"Missing required bank environment variable(s): {', '.join(missing)}"
             )
 
@@ -111,8 +169,13 @@ def load_sync_config() -> SyncConfig:
     product_id = (
         os.environ.get("FINTS_PRODUCT_ID") or cfg.fints_product_id or DEFAULT_FINTS_PRODUCT_ID
     ).strip()
-    raw_state = (os.environ.get("SAVINGSTRACKER_STATE_DIR") or cfg.savingstracker_state_dir).strip()
-    state_dir = Path(raw_state).expanduser() if raw_state else cfg.state_dir
+    raw_dir = (
+        os.environ.get("SAVINGSTRACKER_TOKEN_DIR")
+        or os.environ.get("SAVINGSTRACKER_STATE_DIR")
+        or cfg.savingstracker_token_dir
+        or cfg.savingstracker_state_dir
+    ).strip()
+    token_dir = Path(raw_dir).expanduser() if raw_dir else cfg.token_dir
     bank_name = KNOWN_BANK_NAMES.get(blz, f"Bank {blz}" if blz else "Bank")
     db_url = (
         os.environ.get("SAVINGSTRACKER_DATABASE_URL")
@@ -125,7 +188,7 @@ def load_sync_config() -> SyncConfig:
         bank_pin=pin,
         fints_url=fints_url,
         fints_product_id=product_id,
-        state_dir=state_dir,
+        state_dir=token_dir,
         bank_name=bank_name,
         database_url=db_url,
     )
@@ -225,26 +288,47 @@ def _fetch_from_open_client(
     until: date | None = None,
     skip_ibans: set[str] | None = None,
     should_stop: Callable[[], bool] | None = None,
-) -> tuple[list[BankAccountInfo], dict[str, list[RawTransaction]], bool]:
+    budget_s: float | None = None,
+    on_progress: Callable[[float, str], None] | None = None,
+) -> tuple[list[BankAccountInfo], dict[str, list[RawTransaction]], bool, list[str]]:
     """Pull SEPA accounts, live balances, and transactions on an already-open FinTS dialog."""
+    deadline = (time.monotonic() + budget_s) if budget_s is not None and budget_s > 0 else None
+    reserve_s = min(10.0, budget_s / 2.0) if budget_s is not None and budget_s > 0 else 0.0
+
     accounts = adapter._fetch_accounts_sync(client)
     tx_by_iban: dict[str, list[RawTransaction]] = {}
+    warnings: list[str] = []
     finished = True
     skip = {i.replace(" ", "").upper() for i in (skip_ibans or set())}
+    total = len(accounts)
 
-    for acc in accounts:
+    for idx, acc in enumerate(accounts, start=1):
         if should_stop and should_stop():
             finished = False
+            warnings.append("stopped cooperatively before all accounts finished")
             break
+        if deadline is not None and (deadline - time.monotonic()) < reserve_s:
+            finished = False
+            warnings.append(
+                f"time budget ({budget_s:g}s) reached after {idx - 1}/{total} accounts; "
+                "remaining accounts deferred to next pass"
+            )
+            break
+
         norm_iban = (acc.iban or "").replace(" ", "").upper()
         if norm_iban and norm_iban in skip:
+            if on_progress is not None and total > 0:
+                on_progress(round(idx / total, 4), f"account {idx}/{total} (cached)")
             continue
+
         raw_txs = adapter._fetch_transactions_sync(client, acc.iban, since)
         if until is not None:
             raw_txs = [tx for tx in raw_txs if tx.transaction_date <= until]
         tx_by_iban[acc.iban] = raw_txs
+        if on_progress is not None and total > 0:
+            on_progress(round(idx / total, 4), f"account {idx}/{total}")
 
-    return accounts, tx_by_iban, finished
+    return accounts, tx_by_iban, finished, warnings
 
 
 async def _persist_imported_data(
@@ -256,9 +340,16 @@ async def _persist_imported_data(
     since: date,
     until: date | None,
     finished: bool,
+    warnings: list[str] | None = None,
 ) -> ImportSummary:
     """Persist fetched accounts, live balances, and deduplicated transactions into Postgres."""
-    summary = ImportSummary(since=since, until=until, finished=finished)
+    import_all_models()
+    summary = ImportSummary(
+        since=since,
+        until=until,
+        finished=finished,
+        warnings=list(warnings or []),
+    )
 
     async with open_cli_session(database_url or None) as session:
         user = (
@@ -327,6 +418,42 @@ async def _persist_imported_data(
 # ── High-level commands ────────────────────────────────────────────────────
 
 
+def _record_auth_error(
+    conn: psycopg.Connection[Any] | None, err: SyncError, ts: datetime
+) -> None:
+    if conn is None:
+        return
+    st.set_sync_state(
+        conn,
+        "bank_auth",
+        {
+            "status": "error",
+            "error": str(err),
+            "error_kind": err.error_kind,
+            "updated_at": ts.isoformat(),
+        },
+        now=ts,
+    )
+
+
+def _record_sync_error(
+    conn: psycopg.Connection[Any] | None, err: SyncError, ts: datetime
+) -> None:
+    if conn is None:
+        return
+    st.set_sync_state(
+        conn,
+        "sync_status",
+        {
+            "ok": False,
+            "error": str(err),
+            "error_kind": err.error_kind,
+            "failed_at": ts.isoformat(),
+        },
+        now=ts,
+    )
+
+
 def run_login(
     config: SyncConfig,
     *,
@@ -335,7 +462,7 @@ def run_login(
     confirm: bool = False,
     restart: bool = False,
     now: datetime | None = None,
-    client_factory: Callable[[SyncConfig, bytes | None], Any] = _create_fints_client,
+    client_factory: Callable[[SyncConfig, bytes | None], Any] | None = None,
     persist_fn: Callable[..., Any] | None = None,
 ) -> LoginOutcome:
     """Two-step non-interactive FinTS login / TAN confirmation.
@@ -348,8 +475,14 @@ def run_login(
       ``tan_pending.json``. If the paused dialog belonged to a ``sync_once`` / ``backfill``,
       completes the import within the approved dialog.
     """
+    factory = client_factory or _create_fints_client
     ts = now or st.utc_now()
-    config.require_credentials()
+    try:
+        config.require_credentials()
+    except AuthRequiredError as exc:
+        _record_auth_error(conn, exc, ts)
+        raise
+
     adapter = FinTSAdapter()
 
     if restart:
@@ -360,22 +493,25 @@ def run_login(
     if code is not None or confirm:
         pending = st.load_tan_pending(config.state_dir, now=ts)
         if pending is None:
-            raise SyncError(
+            err = SyncError(
                 "No pending bank approval found (or it expired). "
                 "Start again with `savingstracker sync login`."
             )
-        from fints.client import NeedRetryResponse
+            _record_auth_error(conn, err, ts)
+            raise err
 
-        tan_response = NeedRetryResponse.from_data(pending["tan_response_data"])
-        if pending["decoupled"]:
-            tan_response.decoupled = True
         tan_value = "" if confirm else (code or "")
-
-        client = client_factory(config, pending["client_data"])
+        sync_summary: ImportSummary | None = None
         try:
+            from fints.client import NeedRetryResponse
+
+            tan_response = NeedRetryResponse.from_data(pending["tan_response_data"])
+            if pending["decoupled"]:
+                tan_response.decoupled = True
+
+            client = factory(config, pending["client_data"])
             with client.resume_dialog(pending["dialog_data"]):
                 adapter._submit_tan(client, tan_response, tan_value, pending["decoupled"])
-                sync_summary: ImportSummary | None = None
                 if pending["kind"] in ("sync_once", "backfill"):
                     since = (
                         date.fromisoformat(pending["since"])
@@ -383,7 +519,7 @@ def run_login(
                         else import_since_date()
                     )
                     until = date.fromisoformat(pending["until"]) if pending.get("until") else None
-                    accounts, tx_by_iban, finished = _fetch_from_open_client(
+                    accounts, tx_by_iban, finished, warnings = _fetch_from_open_client(
                         client, adapter, since=since, until=until
                     )
                     persister = persist_fn or _persist_imported_data
@@ -396,22 +532,21 @@ def run_login(
                             since=since,
                             until=until,
                             finished=finished,
+                            warnings=warnings,
                         )
                     )
-            blob = client.deconstruct(including_private=True)
+            blob = client.deconstruct(including_private=False)
             st.save_fints_state(config.state_dir, blob)
             st.clear_tan_pending(config.state_dir)
         except Exception as exc:
             st.clear_tan_pending(config.state_dir)
-            msg = _friendly_tan_error(exc)
-            if conn is not None:
-                st.set_sync_state(
-                    conn,
-                    "bank_auth",
-                    {"status": "error", "error": msg, "updated_at": ts.isoformat()},
-                    now=ts,
-                )
-            raise SyncError(f"TAN verification failed: {msg}") from exc
+            err = _classify_exception(
+                exc, prefix="TAN verification failed", friendly=_friendly_tan_error(exc)
+            )
+            _record_auth_error(conn, err, ts)
+            if pending["kind"] in ("sync_once", "backfill"):
+                _record_sync_error(conn, err, ts)
+            raise err from exc
 
         if conn is not None:
             st.set_sync_state(
@@ -457,13 +592,13 @@ def run_login(
             challenge=existing["challenge"],
             message=(
                 "A bank approval is already pending. Approve in your banking app, then run "
-                "`savingstracker sync login --code OK` (or pass the TAN code with `--code`)."
+                "`savingstracker sync login --code -` (passing OK or the TAN on stdin)."
             ),
         )
 
     saved_state = st.load_fints_state(config.state_dir)
-    client = client_factory(config, saved_state)
     try:
+        client = factory(config, saved_state)
         adapter._configure_tan_mechanism(client)
         with client:
             if getattr(client, "init_tan_response", None):
@@ -493,21 +628,16 @@ def run_login(
                     decoupled=is_decoupled,
                     challenge=challenge,
                     message=(
-                        f"{challenge} Then run `savingstracker sync login --code OK` "
-                        "(or `--code <TAN>`)."
+                        f"{challenge} Then run `savingstracker sync login --code -` "
+                        "(passing OK or the TAN on stdin)."
                     ),
                 )
-        blob = client.deconstruct(including_private=True)
+        blob = client.deconstruct(including_private=False)
         st.save_fints_state(config.state_dir, blob)
     except Exception as exc:
-        if conn is not None:
-            st.set_sync_state(
-                conn,
-                "bank_auth",
-                {"status": "error", "error": str(exc), "updated_at": ts.isoformat()},
-                now=ts,
-            )
-        raise SyncError(f"FinTS login failed: {exc}") from exc
+        err = _classify_exception(exc, prefix="FinTS login failed")
+        _record_auth_error(conn, err, ts)
+        raise err from exc
 
     if conn is not None:
         st.set_sync_state(
@@ -536,30 +666,38 @@ def run_sync_once(
     until_date: date | None = None,
     skip_ibans: set[str] | None = None,
     kind: str = "sync_once",
+    budget_s: float | None = None,
     now: datetime | None = None,
     should_stop: Callable[[], bool] | None = None,
-    client_factory: Callable[[SyncConfig, bytes | None], Any] = _create_fints_client,
+    on_progress: Callable[[float, str], None] | None = None,
+    client_factory: Callable[[SyncConfig, bytes | None], Any] | None = None,
     persist_fn: Callable[..., Any] | None = None,
 ) -> ImportSummary:
     """Execute one incremental FinTS sync pass.
 
     Raises :class:`TanRequiredError` if the bank challenges for TAN / decoupled app approval
-    (after pausing the FinTS dialog in ``tan_pending.json`` so ``sync login --code ...`` can
+    (after pausing the FinTS dialog in ``tan_pending.json`` so ``sync login --code -`` can
     complete both authentication and import).
     """
+    factory = client_factory or _create_fints_client
     ts = now or st.utc_now()
-    config.require_credentials()
-    adapter = FinTSAdapter()
+    try:
+        config.require_credentials()
+    except AuthRequiredError as exc:
+        _record_auth_error(conn, exc, ts)
+        _record_sync_error(conn, exc, ts)
+        raise
 
+    adapter = FinTSAdapter()
     since = since_date or (
         date.today() - timedelta(days=since_days)
         if since_days is not None
         else import_since_date()
     )
     saved_state = st.load_fints_state(config.state_dir)
-    client = client_factory(config, saved_state)
 
     try:
+        client = factory(config, saved_state)
         adapter._configure_tan_mechanism(client)
         with client:
             if getattr(client, "init_tan_response", None):
@@ -586,46 +724,48 @@ def run_sync_once(
                     now=ts,
                 )
                 raise TanRequiredError(
-                    f"{challenge} Approve and run `savingstracker sync login --code OK` "
-                    "(or `--code <TAN>`).",
+                    f"{challenge} Approve and run `savingstracker sync login --code -` "
+                    "(passing OK or the TAN on stdin).",
                     challenge=challenge,
                     decoupled=is_decoupled,
                 )
 
-            accounts, tx_by_iban, finished = _fetch_from_open_client(
+            accounts, tx_by_iban, finished, warnings = _fetch_from_open_client(
                 client,
                 adapter,
                 since=since,
                 until=until_date,
                 skip_ibans=skip_ibans,
                 should_stop=should_stop,
+                budget_s=budget_s,
+                on_progress=on_progress,
             )
 
-        blob = client.deconstruct(including_private=True)
+        blob = client.deconstruct(including_private=False)
         st.save_fints_state(config.state_dir, blob)
+
+        persister = persist_fn or _persist_imported_data
+        summary: ImportSummary = asyncio.run(
+            persister(
+                config.database_url,
+                bank_name=config.bank_name,
+                accounts=accounts,
+                tx_by_iban=tx_by_iban,
+                since=since,
+                until=until_date,
+                finished=finished,
+                warnings=warnings,
+            )
+        )
     except TanRequiredError:
         raise
     except Exception as exc:
-        st.set_sync_state(
-            conn,
-            "sync_status",
-            {"ok": False, "error": str(exc), "failed_at": ts.isoformat()},
-            now=ts,
-        )
-        raise SyncError(f"FinTS sync failed: {exc}") from exc
+        err = _classify_exception(exc, prefix="FinTS sync failed")
+        if isinstance(err, AuthRequiredError):
+            _record_auth_error(conn, err, ts)
+        _record_sync_error(conn, err, ts)
+        raise err from exc
 
-    persister = persist_fn or _persist_imported_data
-    summary: ImportSummary = asyncio.run(
-        persister(
-            config.database_url,
-            bank_name=config.bank_name,
-            accounts=accounts,
-            tx_by_iban=tx_by_iban,
-            since=since,
-            until=until_date,
-            finished=finished,
-        )
-    )
     st.set_sync_state(
         conn,
         "sync_status",
@@ -635,6 +775,7 @@ def run_sync_once(
             "accounts": summary.accounts,
             "new_transactions": summary.new_transactions,
             "classified": summary.classified,
+            "finished": summary.finished,
             "since": since.isoformat(),
             "until": until_date.isoformat() if until_date else None,
         },
@@ -652,7 +793,8 @@ def run_backfill(
     restart: bool = False,
     now: datetime | None = None,
     should_stop: Callable[[], bool] | None = None,
-    client_factory: Callable[[SyncConfig, bytes | None], Any] = _create_fints_client,
+    on_progress: Callable[[float, str], None] | None = None,
+    client_factory: Callable[[SyncConfig, bytes | None], Any] | None = None,
     persist_fn: Callable[..., Any] | None = None,
 ) -> ImportSummary:
     """Resumable historical import across accounts; persists completed IBANs in ``sync_state``."""
@@ -676,10 +818,12 @@ def run_backfill(
         kind="backfill",
         now=ts,
         should_stop=should_stop,
+        on_progress=on_progress,
         client_factory=client_factory,
         persist_fn=persist_fn,
     )
     all_done = sorted(done_ibans | set(summary.completed_ibans))
+    summary.completed_ibans = all_done
     st.set_sync_state(
         conn,
         "backfill",
@@ -702,14 +846,12 @@ def status_report(
     *,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Read-only status report from Postgres and state_dir (makes zero bank network calls)."""
+    """Read-only status report from Postgres and token_dir (makes zero bank network calls)."""
     sync_status = st.get_sync_state(conn, "sync_status") or {}
     bank_auth = st.get_sync_state(conn, "bank_auth") or {}
     backfill = st.get_sync_state(conn, "backfill") or {}
 
-    acc_row = conn.execute(
-        "SELECT COUNT(*) AS n FROM accounts WHERE is_active"
-    ).fetchone()
+    acc_row = conn.execute("SELECT COUNT(*) AS n FROM accounts WHERE is_active").fetchone()
     tx_row = conn.execute(
         "SELECT COUNT(*) AS n, MAX(transaction_date) AS latest FROM transactions"
     ).fetchone()

@@ -94,11 +94,18 @@ def secrets_from_environ(environ: Mapping[str, str]) -> set[str]:
 
 def _environment() -> dict[str, str]:
     values: dict[str, str] = {}
-    with contextlib.suppress(Exception):
-        if Path(".env").is_file():
-            from dotenv import dotenv_values
+    no_dotenv = os.environ.get("SAVINGSTRACKER_NO_DOTENV", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not no_dotenv:
+        with contextlib.suppress(Exception):
+            if Path(".env").is_file():
+                from dotenv import dotenv_values
 
-            values.update({k: v for k, v in dotenv_values(".env").items() if v})
+                values.update({k: v for k, v in dotenv_values(".env").items() if v})
     values.update(os.environ)
     return values
 

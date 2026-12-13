@@ -1,13 +1,20 @@
-"""Verify packaged SQL migrations and the Tilee runtime contract file."""
+"""Verify packaged SQL migrations, package version parity, and Tilee runtime contract."""
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.resources
+import re
 import tomllib
 from urllib.parse import urlsplit
 
+import savingstracker
 from savingstracker import migrate
 from savingstracker.banking.adapters.fints_adapter import KNOWN_FINTS_URLS
+
+
+def test_version_matches_package_metadata() -> None:
+    assert savingstracker.__version__ == importlib.metadata.version("savingstracker")
 
 
 def test_packaged_migrations_are_discoverable() -> None:
@@ -31,6 +38,8 @@ def test_contract_toml_is_valid_and_complete() -> None:
 
     net = contract["network"]
     assert net["protocol"] == "https"
+    assert net["honours_proxy_env"] is True
+    assert net["honours_ca_env"] is True
     known_hosts = {urlsplit(url).hostname for url in KNOWN_FINTS_URLS.values()}
     assert known_hosts <= set(net["hosts"])
     assert all("://" not in h for h in net["hosts"])
@@ -42,12 +51,28 @@ def test_contract_toml_is_valid_and_complete() -> None:
         "SAVINGSTRACKER_BANK_PIN",
     } <= set(secrets["env"])
     assert len(secrets["outputs"]) >= 2
+    assert all("$SAVINGSTRACKER_TOKEN_DIR/" in out["path"] for out in secrets["outputs"])
+
+    settings_section = contract["settings"]
+    assert settings_section["no_dotenv_env"] == "SAVINGSTRACKER_NO_DOTENV"
 
     db = contract["database"]
     assert db["migrate"][:3] == ["savingstracker", "db", "migrate"]
+    assert db["migrate_idempotent"] is True
     assert db["status"][:3] == ["savingstracker", "db", "status"]
     assert {"account_balances", "transactions_enriched", "monthly_cashflow"} <= set(db["views"])
     assert {"accounts", "transactions", "categories", "sync_state"} <= set(db["tables"])
+
+    view_columns = db["view_columns"]
+    private_columns = db["private_columns"]
+    for view in db["views"]:
+        assert view in view_columns and view_columns[view]
+        assert view in private_columns
+        assert set(private_columns[view]) <= set(view_columns[view])
+    assert "iban" in private_columns["account_balances"]
+    assert {"account_iban", "description", "counterparty", "reference"} <= set(
+        private_columns["transactions_enriched"]
+    )
 
     # Every table and view named in the contract must exist in the packaged SQL migrations.
     all_sql = "\n".join(m.path.read_text("utf-8") for m in migrate.discover())
@@ -58,12 +83,39 @@ def test_contract_toml_is_valid_and_complete() -> None:
 
     cmds = contract["commands"]
     assert cmds["login_start"][:3] == ["savingstracker", "sync", "login"]
-    assert "--code" in cmds["login_code"]
-    assert cmds["sync_once"][:3] == ["savingstracker", "sync", "once"]
-    assert cmds["sync_once_budget_s"] <= 60
+    assert cmds["login_code"] == ["savingstracker", "sync", "login", "--code", "-", "--json"]
+    assert cmds["login_code_stdin"]
+    pattern = re.compile(cmds["login_code_pattern"])
+    assert pattern.match("123456")
+    assert pattern.match("OK")
+    assert pattern.match("ok")
+    assert not pattern.match("not-a-tan")
+
+    assert cmds["sync_once"] == ["savingstracker", "sync", "once", "--budget-s", "25", "--json"]
+    assert cmds["sync_once_budget_s"] == 25
     assert cmds["backfill"][:3] == ["savingstracker", "sync", "backfill"]
+    assert cmds["backfill_progress"] == "ndjson"
+    assert cmds["backfill_timeout_s"] > 0
     assert cmds["status"][:3] == ["savingstracker", "sync", "status"]
 
+    codes = cmds["exit_codes"]
+    assert codes == {
+        "ok": 0,
+        "error": 1,
+        "usage": 2,
+        "mfa_required": 3,
+        "auth_required": 4,
+        "busy": 5,
+        "rate_limited": 75,
+    }
+    by_cmd = cmds["exit_codes_by_command"]
+    assert set(by_cmd) == {"login_start", "login_code", "sync_once", "backfill", "status"}
+    assert 5 in by_cmd["sync_once"]
+    assert 4 in by_cmd["sync_once"]
+    assert 75 in by_cmd["sync_once"]
+    assert 3 in by_cmd["backfill"]
+    assert "accounts_count" in cmds["status_schema"]
+
     disk = contract["disk"]
-    assert disk["state_dir_env"] == "SAVINGSTRACKER_STATE_DIR"
-    assert disk["state_dir_approx_bytes"] > 0
+    assert disk["token_dir_env"] == "SAVINGSTRACKER_TOKEN_DIR"
+    assert 0 < disk["token_dir_approx_bytes"] <= 8192

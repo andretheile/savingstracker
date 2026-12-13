@@ -2,7 +2,8 @@
 
 Used by ``savingstracker db`` migrations, read-only status queries, and URL/option helpers
 shared with the SQLAlchemy async engine so that a Tilee-provisioned plain role owning a single
-schema works identically across ``psycopg`` and ``asyncpg``.
+schema works identically across ``psycopg`` and ``asyncpg`` (including Unix-socket URLs such as
+``postgresql:///board?host=%2Frun%2Fboard%2Fdb&options=...``).
 """
 
 from __future__ import annotations
@@ -10,11 +11,11 @@ from __future__ import annotations
 import os
 import shlex
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import RowFactory, dict_row
+from sqlalchemy.engine.url import make_url
 
 from savingstracker.config import ConfigError, get_settings
 
@@ -24,49 +25,46 @@ DEFAULT_CONNECT_TIMEOUT_S = 10
 def normalize_psycopg_url(url: str) -> str:
     """Convert SQLAlchemy or legacy Postgres URLs to a libpq/psycopg connection string."""
     raw = url.strip()
-    if raw.startswith("postgresql+asyncpg://"):
-        return "postgresql://" + raw[len("postgresql+asyncpg://") :]
-    if raw.startswith("postgresql+psycopg://"):
-        return "postgresql://" + raw[len("postgresql+psycopg://") :]
-    if raw.startswith("postgresql+psycopg2://"):
-        return "postgresql://" + raw[len("postgresql+psycopg2://") :]
-    if raw.startswith("postgres://"):
-        return "postgresql://" + raw[len("postgres://") :]
+    for prefix in (
+        "postgresql+asyncpg://",
+        "postgresql+psycopg://",
+        "postgresql+psycopg2://",
+        "postgres://",
+    ):
+        if raw.startswith(prefix):
+            return "postgresql://" + raw[len(prefix) :]
     return raw
 
 
 def normalize_asyncpg_url(url: str) -> tuple[str, str | None]:
     """Return ``(sqlalchemy_asyncpg_url, url_options)`` stripping libpq ``options=`` query param.
 
-    ``asyncpg`` does not accept libpq's ``options`` query parameter; extracting it here lets us
-    forward ``-c key=value`` settings via ``connect_args={"server_settings": ...}``.
+    Uses SQLAlchemy's ``make_url`` so Unix-socket URLs with an empty netloc (such as
+    ``postgresql:///board?host=%2Frun%2Fboard%2Fdb&options=...``) retain ``postgresql+asyncpg:///``
+    instead of collapsing to a single slash.
     """
     raw = url.strip()
     if raw.startswith("sqlite"):
         return raw, None
-    if raw.startswith("postgres://"):
-        raw = "postgresql+asyncpg://" + raw[len("postgres://") :]
-    elif raw.startswith("postgresql://"):
-        raw = "postgresql+asyncpg://" + raw[len("postgresql://") :]
-    elif raw.startswith("postgresql+psycopg://"):
-        raw = "postgresql+asyncpg://" + raw[len("postgresql+psycopg://") :]
-    elif raw.startswith("postgresql+psycopg2://"):
-        raw = "postgresql+asyncpg://" + raw[len("postgresql+psycopg2://") :]
 
-    parts = urlsplit(raw)
-    if not parts.query:
-        return raw, None
+    sa_url = make_url(raw)
+    if sa_url.drivername in {
+        "postgres",
+        "postgresql",
+        "postgresql+psycopg",
+        "postgresql+psycopg2",
+        "postgresql+asyncpg",
+    }:
+        sa_url = sa_url.set(drivername="postgresql+asyncpg")
 
-    kept: list[tuple[str, str]] = []
-    extracted_options: str | None = None
-    for key, value in parse_qsl(parts.query, keep_blank_values=True):
-        if key == "options":
-            extracted_options = value
-        else:
-            kept.append((key, value))
-    cleaned = urlunsplit(
-        (parts.scheme, parts.netloc, parts.path, urlencode(kept), parts.fragment)
-    )
+    query = dict(sa_url.query)
+    raw_options = query.pop("options", None)
+    if isinstance(raw_options, tuple):
+        extracted_options = raw_options[-1] if raw_options else None
+    else:
+        extracted_options = str(raw_options) if raw_options is not None else None
+
+    cleaned = sa_url.set(query=query).render_as_string(hide_password=False)
     return cleaned, extracted_options
 
 
@@ -111,13 +109,9 @@ def database_url() -> str:
     configured = get_settings().effective_database_url
     raw = env_primary or env_fallback or configured
     if not raw:
-        raise ConfigError(
-            "SAVINGSTRACKER_DATABASE_URL (or DATABASE_URL) is not set"
-        )
+        raise ConfigError("SAVINGSTRACKER_DATABASE_URL (or DATABASE_URL) is not set")
     if raw.startswith("sqlite"):
-        raise ConfigError(
-            "PostgreSQL URL required for psycopg connection (got SQLite URL)"
-        )
+        raise ConfigError("PostgreSQL URL required for psycopg connection (got SQLite URL)")
     return normalize_psycopg_url(raw)
 
 

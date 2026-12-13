@@ -119,6 +119,22 @@ async def test_plain_single_schema_role_migrates_and_queries_via_pgoptions(monke
                     )
                 }
                 assert views >= contract_views
+                for view_name, expected_cols in contract["database"]["view_columns"].items():
+                    actual_cols = [
+                        r["column_name"]
+                        for r in conn.execute(
+                            """
+                            SELECT column_name
+                            FROM information_schema.columns
+                            WHERE table_schema = %s AND table_name = %s
+                            ORDER BY ordinal_position
+                            """,
+                            (schema, view_name),
+                        )
+                    ]
+                    assert actual_cols == expected_cols, (
+                        f"view {view_name} columns mismatch: {actual_cols} != {expected_cols}"
+                    )
                 in_public = conn.execute(
                     "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
                 ).fetchall()

@@ -13,6 +13,12 @@ class ConfigError(RuntimeError):
     """Required configuration is missing or invalid."""
 
 
+def _dotenv_disabled() -> bool:
+    """Return True when ``SAVINGSTRACKER_NO_DOTENV`` disables loading ``.env`` from cwd."""
+    raw = os.environ.get("SAVINGSTRACKER_NO_DOTENV", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 class Settings(BaseSettings):
     """Application settings loaded from environment variables / .env file."""
 
@@ -66,6 +72,7 @@ class Settings(BaseSettings):
     savingstracker_bank_login: str = ""
     savingstracker_bank_pin: str = ""
     savingstracker_fints_url: str = ""
+    savingstracker_token_dir: str = ""
     savingstracker_state_dir: str = ""
 
     # ── Security ──────────────────────────────────────────
@@ -97,13 +104,23 @@ class Settings(BaseSettings):
         return (self.savingstracker_database_url or self.database_url).strip()
 
     @property
-    def state_dir(self) -> Path:
-        """Directory for FinTS state and pending TAN files (default: XDG/home cache)."""
-        if self.savingstracker_state_dir.strip():
-            return Path(self.savingstracker_state_dir.strip()).expanduser()
+    def token_dir(self) -> Path:
+        """Directory for FinTS state and pending TAN files.
+
+        Prefers ``SAVINGSTRACKER_TOKEN_DIR``, falling back to ``SAVINGSTRACKER_STATE_DIR``
+        and then ``$XDG_STATE_HOME/savingstracker`` (or ``~/.local/state/savingstracker``).
+        """
+        configured = (self.savingstracker_token_dir or self.savingstracker_state_dir).strip()
+        if configured:
+            return Path(configured).expanduser()
         xdg = os.environ.get("XDG_STATE_HOME", "").strip()
         base = Path(xdg) if xdg else Path.home() / ".local" / "state"
         return base / "savingstracker"
+
+    @property
+    def state_dir(self) -> Path:
+        """Backwards-compatible alias for :attr:`token_dir`."""
+        return self.token_dir
 
     @property
     def cors_origins(self) -> list[str]:
@@ -134,7 +151,9 @@ class Settings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
     """Return a cached Settings instance (call ``get_settings.cache_clear()`` in tests)."""
+    if _dotenv_disabled():
+        return Settings(_env_file=None)  # type: ignore[call-arg]
     return Settings()
 
 
-settings = Settings()
+settings = get_settings()

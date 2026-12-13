@@ -34,8 +34,8 @@ from savingstracker.core.base_model import Base
 from savingstracker.core.cache import close_redis
 from savingstracker.core.database import (
     dispose_engine,
-    engine,
     ensure_schema,
+    get_engine,
     get_standalone_session,
 )
 from savingstracker.kpis.router import router as kpis_router
@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Manage application startup and shutdown lifecycle."""
-    async with engine.begin() as conn:
+    async with get_engine().begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     await ensure_schema()
 

@@ -1,4 +1,4 @@
-"""Tests for the savingstracker CLI (`db` & `sync`) and two-step FinTS TAN flow."""
+"""Tests for the savingstracker CLI (`db` & `sync`), exit codes, stdin TAN, budget, and NDJSON."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import pytest
 from typer.testing import CliRunner
 
 from savingstracker import cli
@@ -73,17 +74,18 @@ class _FakeFinTSClient:
         return "OK"
 
     def deconstruct(self, including_private: bool = False) -> bytes:
-        return b"fake-client-state-v1"
+        return b"fake-client-state-v1" * 100
 
 
 class _FakeConn:
     """In-memory stand-in for psycopg.Connection used by unit tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, lock_acquired: bool = True) -> None:
         self.store: dict[str, dict[str, Any]] = {}
         self.accounts_count = 2
         self.tx_count = 42
         self.latest_date = date(2026, 3, 15)
+        self.lock_acquired = lock_acquired
 
     def execute(self, query: str, params: tuple[Any, ...] = ()):
         q = " ".join(query.split()).lower()
@@ -99,7 +101,7 @@ class _FakeConn:
         if "from transactions" in q:
             return _FakeCursor({"n": self.tx_count, "latest": self.latest_date})
         if "pg_try_advisory_lock" in q:
-            return _FakeCursor({"locked": True})
+            return _FakeCursor({"locked": self.lock_acquired})
         return _FakeCursor(None)
 
     def close(self) -> None:
@@ -121,7 +123,7 @@ def _make_config(tmp_path: Path) -> runner.SyncConfig:
         bank_pin="testpin123",
         fints_url="https://fints.dkb.de/fints",
         fints_product_id="TESTPROD",
-        state_dir=tmp_path / "state",
+        state_dir=tmp_path / "tokens",
         bank_name="DKB",
         database_url="sqlite+aiosqlite:///:memory:",
     )
@@ -139,6 +141,19 @@ def test_cli_help_lists_db_and_sync_commands() -> None:
         assert cmd in res.output
 
 
+def test_fints_state_compression_roundtrip(tmp_path: Path) -> None:
+    raw = b"BPD_DATA_REPEATED_" * 300  # 5400 bytes
+    path = state.save_fints_state(tmp_path, raw)
+    assert path.stat().st_size < len(raw)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert state.load_fints_state(tmp_path) == raw
+
+    # Legacy uncompressed file loads cleanly too.
+    legacy = b"tiny"
+    path.write_bytes(legacy)
+    assert state.load_fints_state(tmp_path) == legacy
+
+
 def test_login_no_tan_saves_state_with_0600(tmp_path: Path) -> None:
     cfg = _make_config(tmp_path)
     conn = _FakeConn()
@@ -151,13 +166,14 @@ def test_login_no_tan_saves_state_with_0600(tmp_path: Path) -> None:
     )
     assert outcome.status == "signed_in"
     state_file = state.fints_state_path(cfg.state_dir)
-    assert state_file.read_bytes() == b"fake-client-state-v1"
+    assert state.load_fints_state(cfg.state_dir) == b"fake-client-state-v1" * 100
+    assert state_file.stat().st_size < 200  # compressed!
     assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
     assert stat.S_IMODE(cfg.state_dir.stat().st_mode) == 0o700
     assert conn.store["bank_auth"]["status"] == "signed_in"
 
 
-def test_two_step_decoupled_login_and_confirm(tmp_path: Path, monkeypatch) -> None:
+def test_two_step_decoupled_login_and_stdin_code(tmp_path: Path, monkeypatch) -> None:
     cfg = _make_config(tmp_path)
     conn = _FakeConn()
     step1_client = _FakeFinTSClient(require_tan=True)
@@ -173,26 +189,73 @@ def test_two_step_decoupled_login_and_confirm(tmp_path: Path, monkeypatch) -> No
     pending_file = state.tan_pending_path(cfg.state_dir)
     assert pending_file.is_file()
     assert stat.S_IMODE(pending_file.stat().st_mode) == 0o600
-    # PIN must never be written to tan_pending.json
     assert cfg.bank_pin not in pending_file.read_text(encoding="utf-8")
 
-    # Step 2: resumes paused dialog, confirms decoupled approval, cleans up tan_pending.json
+    # Step 2 via CLI `--code -` reading `OK\n` from stdin
     step2_client = _FakeFinTSClient(require_tan=False)
     monkeypatch.setattr(
         "fints.client.NeedRetryResponse.from_data",
         classmethod(lambda cls, data: _FakeTanResponse(decoupled=False)),
     )
-    outcome2 = runner.run_login(
-        cfg,
-        conn=conn,  # type: ignore[arg-type]
-        code="OK",
-        client_factory=lambda _c, _d: step2_client,
-    )
-    assert outcome2.status == "signed_in"
+    monkeypatch.setattr(runner, "load_sync_config", lambda: cfg)
+    monkeypatch.setattr("savingstracker.db.connect", lambda: conn)
+    monkeypatch.setattr(runner, "_create_fints_client", lambda _c, _d=None: step2_client)
+
+    res = cli_runner.invoke(cli.get_app(), ["sync", "login", "--code", "-", "--json"], input="OK\n")
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["status"] == "signed_in"
     assert step2_client.resumed is True
     assert step2_client.tan_submitted == [("", True)]
     assert not pending_file.exists()
-    assert state.fints_state_path(cfg.state_dir).is_file()
+
+
+def test_login_records_auth_error_when_deserialization_or_factory_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg = _make_config(tmp_path)
+    conn = _FakeConn()
+    state.save_tan_pending(
+        cfg.state_dir,
+        client_data=b"c",
+        dialog_data=b"d",
+        tan_response_data=b"corrupt",
+        decoupled=False,
+        challenge="Enter TAN",
+    )
+
+    def _boom(cls, data):
+        raise ValueError("corrupt tan blob")
+
+    monkeypatch.setattr("fints.client.NeedRetryResponse.from_data", classmethod(_boom))
+    with pytest.raises(runner.SyncError, match="corrupt tan blob"):
+        runner.run_login(cfg, conn=conn, code="123456")  # type: ignore[arg-type]
+    assert conn.store["bank_auth"]["status"] == "error"
+    assert "corrupt tan blob" in conn.store["bank_auth"]["error"]
+
+
+def test_sync_once_records_sync_status_when_persist_fails(tmp_path: Path, monkeypatch) -> None:
+    cfg = _make_config(tmp_path)
+    conn = _FakeConn()
+    fake_client = _FakeFinTSClient(require_tan=False)
+    monkeypatch.setattr(
+        runner,
+        "_fetch_from_open_client",
+        lambda *_a, **_kw: ([], {}, True, []),
+    )
+
+    async def _failing_persist(*_a, **_kw):
+        raise RuntimeError("db write exploded")
+
+    with pytest.raises(runner.SyncError, match="db write exploded"):
+        runner.run_sync_once(
+            conn,  # type: ignore[arg-type]
+            cfg,
+            client_factory=lambda _c, _d: fake_client,
+            persist_fn=_failing_persist,
+        )
+    assert conn.store["sync_status"]["ok"] is False
+    assert "db write exploded" in conn.store["sync_status"]["error"]
 
 
 def test_sync_once_pauses_on_tan_then_login_completes_import(tmp_path: Path, monkeypatch) -> None:
@@ -200,24 +263,20 @@ def test_sync_once_pauses_on_tan_then_login_completes_import(tmp_path: Path, mon
     conn = _FakeConn()
     step1_client = _FakeFinTSClient(require_tan=True)
 
-    # sync once hits TAN -> raises TanRequiredError & saves kind="sync_once"
-    try:
+    with pytest.raises(runner.TanRequiredError) as exc_info:
         runner.run_sync_once(
             conn,  # type: ignore[arg-type]
             cfg,
             since_date=date(2026, 2, 1),
             client_factory=lambda _c, _d: step1_client,
         )
-        raise AssertionError("expected TanRequiredError")
-    except runner.TanRequiredError as exc:
-        assert exc.decoupled is True
+    assert exc_info.value.decoupled is True
 
     pending = state.load_tan_pending(cfg.state_dir)
     assert pending is not None
     assert pending["kind"] == "sync_once"
     assert pending["since"] == "2026-02-01"
 
-    # Step 2 completes both auth and import inside the approved dialog
     step2_client = _FakeFinTSClient(require_tan=False)
     monkeypatch.setattr(
         "fints.client.NeedRetryResponse.from_data",
@@ -234,6 +293,7 @@ def test_sync_once_pauses_on_tan_then_login_completes_import(tmp_path: Path, mon
                 ]
             },
             True,
+            [],
         ),
     )
 
@@ -255,11 +315,40 @@ def test_sync_once_pauses_on_tan_then_login_completes_import(tmp_path: Path, mon
     assert conn.store["sync_status"]["ok"] is True
 
 
-def test_sync_cli_exit_code_3_on_mfa_required(tmp_path: Path, monkeypatch) -> None:
+def test_sync_cli_exit_codes_busy_auth_rate_limit_mfa(tmp_path: Path, monkeypatch) -> None:
     cfg = _make_config(tmp_path)
-    conn = _FakeConn()
     monkeypatch.setattr(runner, "load_sync_config", lambda: cfg)
-    monkeypatch.setattr("savingstracker.db.connect", lambda: conn)
+
+    # Exit 5: advisory lock busy
+    busy_conn = _FakeConn(lock_acquired=False)
+    monkeypatch.setattr("savingstracker.db.connect", lambda: busy_conn)
+    res_busy = cli_runner.invoke(cli.get_app(), ["sync", "once", "--budget-s", "25", "--json"])
+    assert res_busy.exit_code == 5
+    assert json.loads(res_busy.output)["error_kind"] == "busy"
+
+    # Exit 4: auth_required
+    ok_conn = _FakeConn(lock_acquired=True)
+    monkeypatch.setattr("savingstracker.db.connect", lambda: ok_conn)
+    monkeypatch.setattr(
+        runner,
+        "run_sync_once",
+        lambda *_a, **_kw: (_ for _ in ()).throw(runner.AuthRequiredError("PIN falsch (9910)")),
+    )
+    res_auth = cli_runner.invoke(cli.get_app(), ["sync", "once", "--json"])
+    assert res_auth.exit_code == 4
+    assert json.loads(res_auth.output)["error_kind"] == "auth"
+
+    # Exit 75: rate_limited
+    monkeypatch.setattr(
+        runner,
+        "run_sync_once",
+        lambda *_a, **_kw: (_ for _ in ()).throw(runner.RateLimitedError("HTTP 429")),
+    )
+    res_rate = cli_runner.invoke(cli.get_app(), ["sync", "once", "--json"])
+    assert res_rate.exit_code == 75
+    assert json.loads(res_rate.output)["error_kind"] == "rate_limit"
+
+    # Exit 3: mfa_required
     monkeypatch.setattr(
         runner,
         "run_login",
@@ -270,11 +359,79 @@ def test_sync_cli_exit_code_3_on_mfa_required(tmp_path: Path, monkeypatch) -> No
             message="Approve in DKB app",
         ),
     )
-    res = cli_runner.invoke(cli.get_app(), ["sync", "login", "--json"])
-    assert res.exit_code == 3
-    payload = json.loads(res.output)
-    assert payload["status"] == "mfa_required"
-    assert payload["decoupled"] is True
+    res_mfa = cli_runner.invoke(cli.get_app(), ["sync", "login", "--json"])
+    assert res_mfa.exit_code == 3
+    assert json.loads(res_mfa.output)["status"] == "mfa_required"
+
+
+def test_sync_once_budget_stops_between_accounts(tmp_path: Path, monkeypatch) -> None:
+    """When monotonic clock exceeds reserve, _fetch_from_open_client stops before next account."""
+    fake_adapter = runner.FinTSAdapter()
+    accounts = [
+        BankAccountInfo("DE89370400440532013001", "A1", "EUR", Decimal("100")),
+        BankAccountInfo("DE89370400440532013002", "A2", "EUR", Decimal("200")),
+    ]
+    monkeypatch.setattr(fake_adapter, "_fetch_accounts_sync", lambda _c: accounts)
+
+    clock = iter([100.0, 101.0, 118.0])  # budget=25 -> deadline=125, reserve=10; 2nd account left=7 < 10
+    monkeypatch.setattr(runner.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(fake_adapter, "_fetch_transactions_sync", lambda _c, iban, _s: [])
+
+    fetched_accs, tx_map, finished, warnings = runner._fetch_from_open_client(
+        object(), fake_adapter, since=date(2026, 1, 1), budget_s=25.0
+    )
+    assert len(fetched_accs) == 2
+    assert list(tx_map.keys()) == ["DE89370400440532013001"]
+    assert finished is False
+    assert any("budget" in w for w in warnings)
+
+
+def test_sync_backfill_emits_ndjson_progress_and_exit_3_when_unfinished(
+    tmp_path: Path, monkeypatch
+) -> None:
+    cfg = _make_config(tmp_path)
+    conn = _FakeConn()
+    monkeypatch.setattr(runner, "load_sync_config", lambda: cfg)
+    monkeypatch.setattr("savingstracker.db.connect", lambda: conn)
+
+    def _fake_backfill(_conn, _cfg, *, since, on_progress=None, **_kw):
+        if on_progress:
+            on_progress(0.5, "account 1/2")
+            on_progress(1.0, "account 2/2")
+        return runner.ImportSummary(
+            accounts=2,
+            new_transactions=10,
+            classified=8,
+            since=since,
+            finished=True,
+            completed_ibans=["DE1", "DE2"],
+        )
+
+    monkeypatch.setattr(runner, "run_backfill", _fake_backfill)
+    res = cli_runner.invoke(
+        cli.get_app(), ["sync", "backfill", "--since", "2026-01-01", "--json"]
+    )
+    assert res.exit_code == 0, res.output
+    lines = [json.loads(line) for line in res.output.strip().splitlines()]
+    assert lines[0] == {"progress": 0.5, "note": "account 1/2"}
+    assert lines[1] == {"progress": 1.0, "note": "account 2/2"}
+    assert lines[2]["finished"] is True
+    assert lines[2]["new_transactions"] == 10
+
+    # Unfinished backfill (e.g. stopped by SIGTERM) exits 3 with finished=False
+    monkeypatch.setattr(
+        runner,
+        "run_backfill",
+        lambda *_a, **_kw: runner.ImportSummary(
+            accounts=1, new_transactions=4, since=date(2026, 1, 1), finished=False
+        ),
+    )
+    res_partial = cli_runner.invoke(
+        cli.get_app(), ["sync", "backfill", "--since", "2026-01-01", "--json"]
+    )
+    assert res_partial.exit_code == 3
+    final_line = json.loads(res_partial.output.strip().splitlines()[-1])
+    assert final_line["finished"] is False
 
 
 def test_sync_status_is_read_only_without_network(tmp_path: Path, monkeypatch) -> None:

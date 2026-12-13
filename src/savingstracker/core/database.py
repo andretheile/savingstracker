@@ -1,7 +1,8 @@
-"""Async database engine, session factory, and dependency provider."""
+"""Async database engine, lazy session factory, and ORM model registry helper."""
 
 from __future__ import annotations
 
+import importlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -14,8 +15,26 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from savingstracker.config import get_settings, settings
+from savingstracker.config import get_settings
 from savingstracker.db import asyncpg_server_settings, normalize_asyncpg_url
+
+_MODEL_MODULES: tuple[str, ...] = (
+    "savingstracker.accounts.models",
+    "savingstracker.auth.models",
+    "savingstracker.banking.models",
+    "savingstracker.classification.models",
+    "savingstracker.kpis.models",
+    "savingstracker.projections.models",
+    "savingstracker.scheduler.models",
+    "savingstracker.transactions.models",
+    "savingstracker.users.models",
+)
+
+
+def import_all_models() -> None:
+    """Import every ORM model module so SQLAlchemy relationships resolve cleanly."""
+    for module_name in _MODEL_MODULES:
+        importlib.import_module(module_name)
 
 
 def build_async_engine(
@@ -52,18 +71,37 @@ def build_async_engine(
     return create_async_engine(clean_url, **engine_kwargs)
 
 
-engine = build_async_engine(settings.effective_database_url, echo=settings.debug)
+# Lazily initialized on first access so importing this module (e.g. during `db migrate`)
+# never eagerly parses DATABASE_URL or constructs an async engine.
+engine: AsyncEngine | None = None
+async_session_factory: async_sessionmaker[AsyncSession] | None = None
 
-async_session_factory = async_sessionmaker(
-    engine,
-    class_=AsyncSession,
-    expire_on_commit=False,
-)
+
+def get_engine() -> AsyncEngine:
+    """Return the shared async engine, creating it lazily on first use."""
+    global engine  # noqa: PLW0603
+    if engine is None:
+        cfg = get_settings()
+        engine = build_async_engine(cfg.effective_database_url, echo=cfg.debug)
+    return engine
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    """Return the shared async session factory, creating it lazily on first use."""
+    global async_session_factory  # noqa: PLW0603
+    if async_session_factory is None:
+        async_session_factory = async_sessionmaker(
+            get_engine(),
+            class_=AsyncSession,
+            expire_on_commit=False,
+        )
+    return async_session_factory
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency — yields an async DB session, auto-closes on exit."""
-    async with async_session_factory() as session:
+    factory = get_session_factory()
+    async with factory() as session:
         try:
             yield session
             await session.commit()
@@ -75,7 +113,8 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
 @asynccontextmanager
 async def get_standalone_session() -> AsyncGenerator[AsyncSession, None]:
     """Context manager for use outside FastAPI (Celery tasks, scripts)."""
-    async with async_session_factory() as session:
+    factory = get_session_factory()
+    async with factory() as session:
         try:
             yield session
             await session.commit()
@@ -89,6 +128,7 @@ async def open_cli_session(
     url: str | None = None,
 ) -> AsyncGenerator[AsyncSession, None]:
     """Open a fresh async session from current env vars (with NullPool) for CLI commands."""
+    import_all_models()
     cli_engine = build_async_engine(url, use_null_pool=True, echo=False)
     factory = async_sessionmaker(cli_engine, class_=AsyncSession, expire_on_commit=False)
     try:
@@ -107,7 +147,7 @@ async def ensure_schema() -> None:
     """Add columns that create_all will not apply to an existing SQLite/Postgres DB."""
     from sqlalchemy import inspect, text
 
-    async with engine.begin() as conn:
+    async with get_engine().begin() as conn:
 
         def column_names(sync_conn, table: str) -> set[str]:
             insp = inspect(sync_conn)
@@ -167,4 +207,8 @@ async def ensure_schema() -> None:
 
 async def dispose_engine() -> None:
     """Gracefully close all connections on shutdown."""
-    await engine.dispose()
+    global engine, async_session_factory  # noqa: PLW0603
+    if engine is not None:
+        await engine.dispose()
+        engine = None
+    async_session_factory = None

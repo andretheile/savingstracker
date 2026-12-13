@@ -1,4 +1,4 @@
-"""Persistent state helpers for headless FinTS sync (Postgres sync_state + 0600 state dir)."""
+"""Persistent state helpers for headless FinTS sync (Postgres sync_state + 0600 token dir)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import tempfile
+import zlib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from psycopg.types.json import Jsonb
 FINTS_STATE_FILENAME = "fints_state.bin"
 TAN_PENDING_FILENAME = "tan_pending.json"
 TAN_PENDING_TTL_SECONDS = 900  # 15 minutes (banks usually close paused FinTS dialogs sooner)
+_COMPRESSED_MAGIC = b"STZ1"
 
 
 def utc_now() -> datetime:
@@ -60,18 +62,27 @@ def tan_pending_path(state_dir: Path) -> Path:
 
 
 def load_fints_state(state_dir: Path) -> bytes | None:
-    """Return saved FinTS ``deconstruct()`` datablob (system_id/BPD/UPD) or None."""
+    """Return saved FinTS ``deconstruct()`` datablob (decompressing if wrapped) or None."""
     path = fints_state_path(state_dir)
     if not path.is_file():
         return None
     data = path.read_bytes()
-    return data if data else None
+    if not data:
+        return None
+    if data.startswith(_COMPRESSED_MAGIC):
+        try:
+            return zlib.decompress(data[len(_COMPRESSED_MAGIC) :])
+        except zlib.error:
+            return None
+    return data
 
 
 def save_fints_state(state_dir: Path, blob: bytes) -> Path:
-    """Persist FinTS ``deconstruct()`` datablob with mode 0600."""
+    """Persist FinTS ``deconstruct()`` datablob with mode 0600, compressed when smaller."""
     path = fints_state_path(state_dir)
-    _atomic_write_bytes(path, blob)
+    compressed = _COMPRESSED_MAGIC + zlib.compress(blob, level=9)
+    payload = compressed if len(compressed) < len(blob) else blob
+    _atomic_write_bytes(path, payload)
     return path
 
 

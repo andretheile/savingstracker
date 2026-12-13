@@ -19,8 +19,9 @@ def test_version_matches_package_metadata() -> None:
 
 def test_packaged_migrations_are_discoverable() -> None:
     migrations = migrate.discover()
-    assert [m.version for m in migrations] == [1]
+    assert [m.version for m in migrations] == [1, 2]
     assert migrations[0].filename == "0001_init.sql"
+    assert migrations[1].filename == "0002_cashflow_and_kpis.sql"
     assert migrations[0].path.parent == migrate.default_migrations_dir()
 
 
@@ -60,7 +61,13 @@ def test_contract_toml_is_valid_and_complete() -> None:
     assert db["migrate"][:3] == ["savingstracker", "db", "migrate"]
     assert db["migrate_idempotent"] is True
     assert db["status"][:3] == ["savingstracker", "db", "status"]
-    assert {"account_balances", "transactions_enriched", "monthly_cashflow"} <= set(db["views"])
+    assert {
+        "account_balances",
+        "transactions_enriched",
+        "monthly_cashflow",
+        "monthly_category_totals",
+        "kpi_latest",
+    } <= set(db["views"])
     assert {"accounts", "transactions", "categories", "sync_state"} <= set(db["tables"])
 
     view_columns = db["view_columns"]
@@ -73,6 +80,8 @@ def test_contract_toml_is_valid_and_complete() -> None:
     assert {"account_iban", "description", "counterparty", "reference"} <= set(
         private_columns["transactions_enriched"]
     )
+    assert "counts_in_cashflow" in view_columns["transactions_enriched"]
+    assert "display_category_name" in view_columns["transactions_enriched"]
 
     # Every table and view named in the contract must exist in the packaged SQL migrations.
     all_sql = "\n".join(m.path.read_text("utf-8") for m in migrate.discover())
@@ -82,6 +91,15 @@ def test_contract_toml_is_valid_and_complete() -> None:
         assert f"CREATE TABLE {table}" in all_sql
 
     cmds = contract["commands"]
+    assert {
+        "tx_classify",
+        "tx_exclude",
+        "tx_reclassify",
+        "account_set",
+        "account_add_depot",
+        "kpi_add",
+        "kpi_eval",
+    } <= set(cmds["actions"])
     assert cmds["login_start"][:3] == ["savingstracker", "sync", "login"]
     assert cmds["login_code"] == ["savingstracker", "sync", "login", "--code", "-", "--json"]
     assert cmds["login_code_stdin"]

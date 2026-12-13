@@ -37,7 +37,11 @@ from savingstracker.classification.service import (
 )
 from savingstracker.config import get_settings
 from savingstracker.core.database import import_all_models, open_cli_session
-from savingstracker.kpis.service import ensure_builtin_kpis_seeded
+from savingstracker.kpis.service import (
+    ensure_builtin_kpis_seeded,
+    evaluate_and_save_kpis_for_user,
+    month_bounds,
+)
 from savingstracker.sync import state as st
 from savingstracker.transactions.models import Transaction
 from savingstracker.transactions.service import add_transaction
@@ -211,6 +215,7 @@ class ImportSummary:
     accounts: int = 0
     new_transactions: int = 0
     classified: int = 0
+    kpis_updated: int = 0
     since: date | None = None
     until: date | None = None
     finished: bool = True
@@ -411,6 +416,11 @@ async def _persist_imported_data(
 
         await apply_default_household_selection(session)
         summary.classified = await reclassify_user_transactions(session, user.id)
+        period_start, period_end = month_bounds()
+        snapshots = await evaluate_and_save_kpis_for_user(
+            session, user.id, period_start, period_end
+        )
+        summary.kpis_updated = len(snapshots)
 
     return summary
 

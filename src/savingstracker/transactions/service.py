@@ -27,6 +27,12 @@ def generate_import_hash(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def generate_external_import_hash(account_id: uuid.UUID, external_id: str) -> str:
+    """Dedup hash for bookings that carry a stable bank-side id."""
+    raw = f"{account_id}:ext:{external_id.strip()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 async def add_transaction(
     session: AsyncSession,
     user_id: uuid.UUID,
@@ -39,9 +45,13 @@ async def add_transaction(
     category_id: uuid.UUID | None = None,
     bank_connection_id: uuid.UUID | None = None,
     auto_classify: bool = True,
+    external_id: str | None = None,
 ) -> Transaction:
     """Add a new transaction and optionally run classification rules."""
-    imp_hash = generate_import_hash(account_id, tx_date, Decimal(str(amount)), description)
+    if external_id and external_id.strip():
+        imp_hash = generate_external_import_hash(account_id, external_id)
+    else:
+        imp_hash = generate_import_hash(account_id, tx_date, Decimal(str(amount)), description)
 
     # Check for duplicate
     existing = await session.execute(

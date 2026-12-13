@@ -201,6 +201,34 @@ savingstracker kpi add --name "Dining ratio" --formula "pct(category_dining_out_
 savingstracker kpi eval --json
 ```
 
+### Supported banks
+
+FinTS/HBCI servers are built in for DKB, ING, comdirect, Consorsbank, norisbank, TARGOBANK, Commerzbank, Deutsche Bank, Postbank, HypoVereinsbank, OLB, apoBank, several Volks-/Raiffeisenbanken and Sparda-Banken (Atruvia), GLS Bank and a few Sparkassen (see `src/savingstracker/banking/banks.py`). Any other FinTS bank works once you enter its FinTS URL (`SAVINGSTRACKER_FINTS_URL`, or the URL field in Banking). Sparkassen and Volksbanken have one server each, so their URL can't be derived from the BLZ. N26 has no FinTS access.
+
+### Several banks and Trade Republic (CLI sync)
+
+Set `SAVINGSTRACKER_BANKS` to sync several logins in one `sync once` / `backfill` run. Each bank gets its own variables, token subdirectory and `sync_state` keys. Without `SAVINGSTRACKER_BANKS` the single-bank variables keep working unchanged.
+
+```bash
+SAVINGSTRACKER_BANKS=dkb,tr
+SAVINGSTRACKER_BANK_DKB_BLZ=12030000
+SAVINGSTRACKER_BANK_DKB_LOGIN=...
+SAVINGSTRACKER_BANK_DKB_PIN=...
+SAVINGSTRACKER_BANK_TR_TYPE=traderepublic
+SAVINGSTRACKER_BANK_TR_LOGIN=+49170...        # phone number
+SAVINGSTRACKER_BANK_TR_PIN=1234               # 4-digit app PIN
+SAVINGSTRACKER_BANK_TR_IBAN=DE...             # optional: links DKB -> TR transfers to this account
+SAVINGSTRACKER_BANK_TR_ROLE=depot             # depot (default) | household | personal
+```
+
+```bash
+savingstracker sync login --bank tr --json                 # exit 3: confirm in the Trade Republic app
+echo OK | savingstracker sync login --bank tr --code - --json  # or the 6-digit authenticator code
+savingstracker sync once --budget-s 25 --json              # all banks; `banks` array per bank
+```
+
+**Trade Republic has no official banking interface.** Its sync uses Trade Republic's private app API through the [`pytr`](https://github.com/pytr-org/pytr) library (`pip install "savingstracker[traderepublic]"`), signing in the way Trade Republic's web app does. It is read-only (cash balance and timeline bookings; no orders or payouts), but it is unofficial: it can stop working when Trade Republic changes its apps, and using it is at your own risk under Trade Republic's terms. Buys, sells, savings plans, round-ups and saveback are booked as **Depot Transfer**, so they never count as spending. The web Banking page still connects FinTS banks only.
+
 ---
 
 ## Tests

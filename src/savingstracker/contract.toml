@@ -7,19 +7,41 @@ schema_version = 1
 [package]
 name = "savingstracker"
 extra = "core" # default install (`pip install savingstracker`) covers `db`, `sync`, `tx`, `account`, and `kpi` (wheels only)
+# Trade Republic sync needs `pip install 'savingstracker[traderepublic]'` (unofficial API via pytr).
+optional_extras = ["traderepublic"]
 
 [network]
 # Exact HTTPS FinTS/HBCI endpoints reached by `savingstracker sync` (via python-fints / requests).
 # No plain HTTP.
 protocol = "https"
 hosts = [
-    "fints.dkb.de",
-    "fints.deutsche-bank.de",
-    "hbci.postbank.de",
-    "fints.ing.de",
+    "banking-bw1.s-fints-pt-bw.de",
+    "banking-bw4.s-fints-pt-bw.de",
+    "banking-bw5.s-fints-pt-bw.de",
+    "banking-by6.s-fints-pt-by.de",
+    "banking-hh7.s-fints-pt-hh.de",
+    "banking-hs6.s-fints-pt-hs.de",
+    "banking-li4.s-fints-pt-li.de",
+    "brokerage-hbci.consorsbank.de",
+    "fints.apobank.de",
+    "fints.comdirect.de",
     "fints.commerzbank.de",
+    "fints.deutsche-bank.de",
+    "fints.dkb.de",
+    "fints.ing.de",
+    "fints.norisbank.de",
+    "fints.targobank.de",
+    "fints1.atruvia.de",
+    "fints2.atruvia.de",
     "hbci-01.hypovereinsbank.de",
+    "hbci.olb.de",
+    "hbci.postbank.de",
+    "api.traderepublic.com", # Trade Republic (optional `traderepublic` extra; HTTPS + WSS)
 ]
+# Trade Republic's app API streams data over a TLS websocket (wss://) on the same host.
+websocket_hosts = ["api.traderepublic.com"]
+# Banks outside the curated registry are reached at the URL configured in these variables.
+custom_fints_url_env = ["SAVINGSTRACKER_FINTS_URL", "SAVINGSTRACKER_BANK_{ID}_FINTS_URL"]
 honours_proxy_env = true # HTTPS_PROXY, HTTP_PROXY, NO_PROXY
 honours_ca_env = true    # REQUESTS_CA_BUNDLE, SSL_CERT_FILE
 
@@ -33,13 +55,26 @@ env = [
 optional_env = [
     "FINTS_PRODUCT_ID",
     "SAVINGSTRACKER_FINTS_URL",
+    "SAVINGSTRACKER_BANKS",
 ]
+# Several banks: SAVINGSTRACKER_BANKS=dkb,tr plus one variable set per bank id (upper-cased).
+# TYPE is fints (default) or traderepublic; for Trade Republic LOGIN is the phone number and PIN
+# the 4-digit app PIN. When SAVINGSTRACKER_BANKS is set, the single-bank variables above are ignored.
+banks_env = "SAVINGSTRACKER_BANKS"
+per_bank_env_pattern = "SAVINGSTRACKER_BANK_{ID}_{FIELD}"
+per_bank_fields = ["TYPE", "BLZ", "LOGIN", "PIN", "FINTS_URL", "NAME", "IBAN", "ROLE"]
+per_bank_secret_fields = ["PIN"] # Trade Republic LOGIN (phone number) is redacted from logs too
 # FinTS dialog/system state lives inside SAVINGSTRACKER_TOKEN_DIR (dir mode 0700, files mode 0600).
 # Neither file stores the bank PIN. `fints_state.bin` omits private account lists and is zlib-compressed
 # when smaller so it stays well below 8 KB.
 outputs = [
     { path = "$SAVINGSTRACKER_TOKEN_DIR/fints_state.bin", purpose = "Compressed FinTS client state (system_id, BPD, UPD) refreshed on each session", mode = "0600", persistent = true },
     { path = "$SAVINGSTRACKER_TOKEN_DIR/tan_pending.json", purpose = "Temporary paused FinTS dialog between step 1 and `--code -` (deleted on completion, 15m TTL)", mode = "0600", persistent = false },
+    # With SAVINGSTRACKER_BANKS, each bank uses its own subdirectory instead of the files above.
+    { path = "$SAVINGSTRACKER_TOKEN_DIR/{bank}/fints_state.bin", purpose = "Per-bank FinTS client state (FinTS banks)", mode = "0600", persistent = true },
+    { path = "$SAVINGSTRACKER_TOKEN_DIR/{bank}/tan_pending.json", purpose = "Per-bank paused FinTS dialog (15m TTL)", mode = "0600", persistent = false },
+    { path = "$SAVINGSTRACKER_TOKEN_DIR/{bank}/tr_cookies.txt", purpose = "Trade Republic web-session cookies (sign-in session; no phone number or PIN)", mode = "0600", persistent = true },
+    { path = "$SAVINGSTRACKER_TOKEN_DIR/{bank}/tr_login_pending.json", purpose = "Pending Trade Republic login process id between step 1 and `--code -` (deleted on completion)", mode = "0600", persistent = false },
 ]
 
 [settings]
@@ -199,6 +234,16 @@ backfill_progress = "ndjson"
 # Read-only status report from Postgres and token directory (makes no bank network calls).
 status = ["savingstracker", "sync", "status", "--json"]
 
+[commands.multi_bank]
+# Optional several-bank mode (SAVINGSTRACKER_BANKS). `sync_once`, `backfill` and `status` above
+# cover every bank and add a per-bank `banks` array; when a bank needs approval the payload's
+# top-level `bank` names it and the login commands below take that id.
+banks_env = "SAVINGSTRACKER_BANKS"
+login_start = ["savingstracker", "sync", "login", "--bank", "{bank}", "--json"]
+login_code = ["savingstracker", "sync", "login", "--code", "-", "--bank", "{bank}", "--json"]
+# Trade Republic: pass OK after approving in the Trade Republic app, or the 6-digit code from an
+# authenticator app (both match login_code_pattern).
+
 [commands.actions]
 # Local database-only domain actions (no bank network calls; preserve rule learning & KPI refresh).
 tx_categories = ["savingstracker", "tx", "categories", "--json"]
@@ -231,6 +276,8 @@ backfill = [0, 1, 2, 3, 4, 5, 75]
 status = [0, 1, 2]
 
 [commands.status_schema]
+bank_id = "string"
+bank_type = "fints | traderepublic"
 bank_blz = "string | null"
 bank_name = "string"
 fints_url = "string"
@@ -245,10 +292,12 @@ backfill = "object"
 accounts_count = "int"
 transactions_count = "int"
 latest_transaction_date = "YYYY-MM-DD | null"
+banks = "array of per-bank status objects (same keys; Trade Republic adds has_session)"
 
 [disk]
 token_dir_env = "SAVINGSTRACKER_TOKEN_DIR"
 # Compressed FinTS state (system_id, BPD, UPD without private account lists), typically ~2-4 KB
 # (well under 8 KB); tan_pending.json is transient during two-step sign-in (15m TTL).
 token_dir_approx_bytes = 4096
+token_dir_approx_bytes_per_bank = 4096 # with SAVINGSTRACKER_BANKS (TR cookies ~2-3 KB)
 db_bytes_per_1000_tx = 1048576 # ~1 MB in Postgres per 1,000 transactions + indexes

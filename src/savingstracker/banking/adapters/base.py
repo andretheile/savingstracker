@@ -18,6 +18,10 @@ class BankAccountInfo:
     currency: str = "EUR"
     account_type: str = "checking"  # checking | savings | credit
     balance: Decimal | None = None
+    # Only used when the account is first created (later user changes are kept).
+    display_name: str | None = None
+    is_depot: bool = False
+    include_in_household: bool | None = None
 
 
 @dataclass
@@ -30,6 +34,8 @@ class RawTransaction:
     description: str
     counterparty: str = ""
     reference: str = ""
+    # Stable id from the bank (e.g. a Trade Republic event id); dedupes on it when set.
+    external_id: str | None = None
 
 
 @dataclass

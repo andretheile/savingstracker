@@ -39,7 +39,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _SECRET_NAME = re.compile(
-    r"(TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|ENCRYPTION_KEY|BANK_PIN)$",
+    r"(TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|ACCESS_KEY|PRIVATE_KEY|ENCRYPTION_KEY|(?:^|_)PIN)$",
     re.I,
 )
 _URL_NAME = re.compile(r"(?:^|_)URL(?:_|$)", re.I)

@@ -142,7 +142,7 @@ async def test_fints_adapter_full():
     client_mock.get_transactions.return_value = [stmt_mock]
 
     with patch("fints.client.FinTS3PinTanClient", return_value=client_mock):
-        auth_res = await adapter.connect("12345678", "http://fints", "user", "pin")
+        auth_res = await adapter.connect("12345678", "https://fints", "user", "pin")
         assert auth_res.success is True
         client_mock.fetch_tan_mechanisms.assert_called()
         client_mock.__enter__.assert_called()
@@ -184,7 +184,37 @@ def test_resolve_url_rewrites_legacy_dkb():
     assert adapter._resolve_url(
         "12030000", "https://banking-dkb.s-fints-pt-dkb.de/fints30"
     ) == "https://fints.dkb.de/fints"
-    assert adapter._resolve_url("10070024", "") == "https://fints.deutsche-bank.de/fints"
+    assert adapter._resolve_url("10070024", "") == "https://fints.deutsche-bank.de/"
+
+
+def test_resolve_url_uses_registry_and_rejects_unknown_banks():
+    from savingstracker.banking.banks import (
+        UnknownBankError,
+        bank_name_for,
+        resolve_fints_url,
+    )
+
+    adapter = FinTSAdapter()
+    assert adapter._resolve_url("20041111", "") == "https://fints.comdirect.de/fints"
+    assert adapter._resolve_url("60090100", "") == "https://fints2.atruvia.de/cgi-bin/hbciservlet"
+    assert resolve_fints_url("600 901 00") == "https://fints2.atruvia.de/cgi-bin/hbciservlet"
+    assert bank_name_for("76030080") == "Consorsbank"
+    assert bank_name_for("99999999") == "Bank 99999999"
+    # Corrected endpoints for Postbank and HypoVereinsbank.
+    assert resolve_fints_url("37010050") == "https://hbci.postbank.de/banking/hbci.do"
+    assert resolve_fints_url("70020270") == "https://hbci-01.hypovereinsbank.de/bank/hbci"
+    # An explicit URL always wins, also for banks not in the registry.
+    custom = "https://banking-bw2.s-fints-pt-bw.de/fints30"
+    assert adapter._resolve_url("60050101", custom) == custom
+    assert resolve_fints_url("99999999", custom) == custom
+
+    # Unknown banks no longer fall back to the DKB server.
+    with pytest.raises(UnknownBankError, match="No FinTS server is known for BLZ 99999999"):
+        adapter._resolve_url("99999999", "")
+    with pytest.raises(UnknownBankError, match="does not offer FinTS"):
+        resolve_fints_url("10011001")
+    with pytest.raises(UnknownBankError, match="https"):
+        resolve_fints_url("12030000", "http://fints.dkb.de/fints")
 
 
 def test_select_tan_mechanism_prefers_dkb_app():

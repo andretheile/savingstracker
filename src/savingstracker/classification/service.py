@@ -102,6 +102,17 @@ class BuiltinRule:
 
 # First match wins. Patterns run against description + counterparty + reference.
 BUILTIN_RULES: list[BuiltinRule] = [
+    # Trade Republic cash <-> securities moves (reference "TR:<eventType>", see sync/traderepublic).
+    BuiltinRule(
+        "Depot Transfer",
+        r"\bTR:(?:ORDER_EXECUTED|TRADE_INVOICE|TRADE_CORRECTED|TRADING_TRADE_EXECUTED"
+        r"|IPO_TRADE_EXECUTED|SAVINGS_PLAN_EXECUTED|SAVINGS_PLAN_INVOICE_CREATED"
+        r"|TRADING_SAVINGSPLAN_EXECUTED|BENEFITS_SPARE_CHANGE_EXECUTION|SPARE_CHANGE_AGGREGATE"
+        r"|BENEFITS_SAVEBACK_EXECUTION|SAVEBACK_AGGREGATE|ACQUISITION_TRADE_PERK"
+        r"|PRIVATE_MARKET_FUND_TRADE_EXECUTED|PRIVATE_MARKETS_ORDER_CREATED"
+        r"|PRIVATE_MARKETS_TRADE_EXECUTED)\b",
+        5,
+    ),
     BuiltinRule("Rent & Housing", r"win-win|miete|wohnung|betriebskosten|hausgeld|kaltmiete", 10),
     BuiltinRule(
         "Salary",

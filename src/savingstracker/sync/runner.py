@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -25,17 +25,21 @@ from savingstracker.accounts.service import (
 from savingstracker.banking.adapters.base import BankAccountInfo, RawTransaction
 from savingstracker.banking.adapters.fints_adapter import (
     DEFAULT_FINTS_PRODUCT_ID,
-    DKB_FINTS_URL,
-    KNOWN_FINTS_URLS,
     FinTSAdapter,
     _friendly_tan_error,
+)
+from savingstracker.banking.banks import (
+    UnknownBankError,
+    bank_name_for,
+    normalize_blz,
+    resolve_fints_url,
 )
 from savingstracker.banking.service import import_since_date
 from savingstracker.classification.service import (
     reclassify_user_transactions,
     seed_default_categories,
 )
-from savingstracker.config import get_settings
+from savingstracker.config import ConfigError, get_settings
 from savingstracker.core.database import import_all_models, open_cli_session
 from savingstracker.kpis.service import (
     ensure_builtin_kpis_seeded,
@@ -53,14 +57,6 @@ logger = logging.getLogger(__name__)
 SYNC_LOCK_ID = 0x5356_5453      # "SVTS"
 BACKFILL_LOCK_ID = 0x5356_5442  # "SVTB"
 
-KNOWN_BANK_NAMES: dict[str, str] = {
-    "12030000": "DKB",
-    "10070024": "Deutsche Bank",
-    "37010060": "Postbank",
-    "50010517": "ING",
-    "10040000": "Commerzbank",
-    "70020270": "HypoVereinsbank",
-}
 
 _AUTH_ERROR_MARKERS = (
     "9910",
@@ -129,8 +125,14 @@ def _classify_exception(exc: Exception, *, prefix: str, friendly: str | None = N
     return SyncError(f"{prefix}: {detail}")
 
 
+DEFAULT_BANK_ID = "default"
+LEGACY_ENV_PREFIX = "SAVINGSTRACKER_BANK"
+
+
 @dataclass(frozen=True)
 class SyncConfig:
+    """One FinTS bank login (the single legacy bank, or one entry of ``SAVINGSTRACKER_BANKS``)."""
+
     bank_blz: str
     bank_login: str
     bank_pin: str
@@ -139,6 +141,12 @@ class SyncConfig:
     state_dir: Path
     bank_name: str = ""
     database_url: str = ""
+    bank_id: str = DEFAULT_BANK_ID
+    env_prefix: str = LEGACY_ENV_PREFIX
+    url_env: str = "SAVINGSTRACKER_FINTS_URL"
+    url_error: str = ""
+
+    kind = "fints"
 
     @property
     def token_dir(self) -> Path:
@@ -148,53 +156,101 @@ class SyncConfig:
     def has_credentials(self) -> bool:
         return bool(self.bank_blz and self.bank_login and self.bank_pin)
 
+    def state_key(self, name: str) -> str:
+        """``sync_state`` key; the legacy single bank keeps the unsuffixed keys."""
+        return name if self.bank_id == DEFAULT_BANK_ID else f"{name}:{self.bank_id}"
+
     def require_credentials(self) -> None:
         missing = []
         if not self.bank_blz:
-            missing.append("SAVINGSTRACKER_BANK_BLZ")
+            missing.append(f"{self.env_prefix}_BLZ")
         if not self.bank_login:
-            missing.append("SAVINGSTRACKER_BANK_LOGIN")
+            missing.append(f"{self.env_prefix}_LOGIN")
         if not self.bank_pin:
-            missing.append("SAVINGSTRACKER_BANK_PIN")
+            missing.append(f"{self.env_prefix}_PIN")
         if missing:
             raise AuthRequiredError(
                 f"Missing required bank environment variable(s): {', '.join(missing)}"
             )
+        if not self.fints_url:
+            raise ConfigError(
+                f"{self.url_error or 'No FinTS URL configured.'} (set {self.url_env})"
+            )
 
 
-def load_sync_config() -> SyncConfig:
-    """Build :class:`SyncConfig` from current environment variables / settings."""
+def default_token_dir(environ: Mapping[str, str] | None = None) -> Path:
     cfg = get_settings()
-    blz = (os.environ.get("SAVINGSTRACKER_BANK_BLZ") or cfg.savingstracker_bank_blz).strip()
-    login = (os.environ.get("SAVINGSTRACKER_BANK_LOGIN") or cfg.savingstracker_bank_login).strip()
-    pin = (os.environ.get("SAVINGSTRACKER_BANK_PIN") or cfg.savingstracker_bank_pin).strip()
-    raw_url = (os.environ.get("SAVINGSTRACKER_FINTS_URL") or cfg.savingstracker_fints_url).strip()
-    fints_url = raw_url or KNOWN_FINTS_URLS.get(blz, DKB_FINTS_URL)
-    product_id = (
-        os.environ.get("FINTS_PRODUCT_ID") or cfg.fints_product_id or DEFAULT_FINTS_PRODUCT_ID
-    ).strip()
+    env = os.environ if environ is None else environ
     raw_dir = (
-        os.environ.get("SAVINGSTRACKER_TOKEN_DIR")
-        or os.environ.get("SAVINGSTRACKER_STATE_DIR")
+        env.get("SAVINGSTRACKER_TOKEN_DIR")
+        or env.get("SAVINGSTRACKER_STATE_DIR")
         or cfg.savingstracker_token_dir
         or cfg.savingstracker_state_dir
     ).strip()
-    token_dir = Path(raw_dir).expanduser() if raw_dir else cfg.token_dir
-    bank_name = KNOWN_BANK_NAMES.get(blz, f"Bank {blz}" if blz else "Bank")
-    db_url = (
-        os.environ.get("SAVINGSTRACKER_DATABASE_URL")
-        or os.environ.get("DATABASE_URL")
-        or cfg.effective_database_url
+    return Path(raw_dir).expanduser() if raw_dir else cfg.token_dir
+
+
+def default_database_url(environ: Mapping[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    return (
+        env.get("SAVINGSTRACKER_DATABASE_URL")
+        or env.get("DATABASE_URL")
+        or get_settings().effective_database_url
     ).strip()
+
+
+def fints_product_id(environ: Mapping[str, str] | None = None) -> str:
+    env = os.environ if environ is None else environ
+    return (
+        env.get("FINTS_PRODUCT_ID") or get_settings().fints_product_id or DEFAULT_FINTS_PRODUCT_ID
+    ).strip()
+
+
+def build_fints_config(
+    *,
+    blz: str,
+    login: str,
+    pin: str,
+    configured_url: str,
+    state_dir: Path,
+    bank_id: str = DEFAULT_BANK_ID,
+    env_prefix: str = LEGACY_ENV_PREFIX,
+    url_env: str = "SAVINGSTRACKER_FINTS_URL",
+    name: str = "",
+    environ: Mapping[str, str] | None = None,
+) -> SyncConfig:
+    """Resolve the FinTS URL / bank name for one login (unknown BLZ -> error on use)."""
+    blz = normalize_blz(blz)
+    url_error = ""
+    try:
+        fints_url = resolve_fints_url(blz, configured_url) if blz or configured_url else ""
+    except UnknownBankError as exc:
+        fints_url, url_error = "", str(exc)
     return SyncConfig(
         bank_blz=blz,
-        bank_login=login,
-        bank_pin=pin,
+        bank_login=login.strip(),
+        bank_pin=pin.strip(),
         fints_url=fints_url,
-        fints_product_id=product_id,
-        state_dir=token_dir,
-        bank_name=bank_name,
-        database_url=db_url,
+        fints_product_id=fints_product_id(environ),
+        state_dir=state_dir,
+        bank_name=name.strip() or bank_name_for(blz),
+        database_url=default_database_url(environ),
+        bank_id=bank_id,
+        env_prefix=env_prefix,
+        url_env=url_env,
+        url_error=url_error,
+    )
+
+
+def load_sync_config() -> SyncConfig:
+    """Build the legacy single-bank :class:`SyncConfig` from ``SAVINGSTRACKER_BANK_*``."""
+    cfg = get_settings()
+    return build_fints_config(
+        blz=os.environ.get("SAVINGSTRACKER_BANK_BLZ") or cfg.savingstracker_bank_blz,
+        login=os.environ.get("SAVINGSTRACKER_BANK_LOGIN") or cfg.savingstracker_bank_login,
+        pin=os.environ.get("SAVINGSTRACKER_BANK_PIN") or cfg.savingstracker_bank_pin,
+        configured_url=os.environ.get("SAVINGSTRACKER_FINTS_URL") or cfg.savingstracker_fints_url,
+        state_dir=default_token_dir(),
     )
 
 
@@ -376,10 +432,12 @@ async def _persist_imported_data(
                 acc = await create_account(
                     session=session,
                     user_id=user.id,
-                    name=f"{bank_name} ({b_acc.iban[-4:]})",
+                    name=b_acc.display_name or f"{bank_name} ({b_acc.iban[-4:]})",
                     iban=b_acc.iban,
                     currency=b_acc.currency,
                     initial_balance=float(b_acc.balance) if b_acc.balance is not None else 0.0,
+                    is_depot=b_acc.is_depot,
+                    include_in_household=b_acc.include_in_household,
                 )
             if not acc:
                 continue
@@ -400,6 +458,7 @@ async def _persist_imported_data(
                             counterparty=r_tx.counterparty,
                             reference=r_tx.reference,
                             auto_classify=True,
+                            external_id=r_tx.external_id,
                         )
                         summary.new_transactions += 1
                     except ValueError:
@@ -429,13 +488,13 @@ async def _persist_imported_data(
 
 
 def _record_auth_error(
-    conn: psycopg.Connection[Any] | None, err: SyncError, ts: datetime
+    conn: psycopg.Connection[Any] | None, err: SyncError, ts: datetime, config: Any
 ) -> None:
     if conn is None:
         return
     st.set_sync_state(
         conn,
-        "bank_auth",
+        config.state_key("bank_auth"),
         {
             "status": "error",
             "error": str(err),
@@ -447,13 +506,13 @@ def _record_auth_error(
 
 
 def _record_sync_error(
-    conn: psycopg.Connection[Any] | None, err: SyncError, ts: datetime
+    conn: psycopg.Connection[Any] | None, err: SyncError, ts: datetime, config: Any
 ) -> None:
     if conn is None:
         return
     st.set_sync_state(
         conn,
-        "sync_status",
+        config.state_key("sync_status"),
         {
             "ok": False,
             "error": str(err),
@@ -490,7 +549,7 @@ def run_login(
     try:
         config.require_credentials()
     except AuthRequiredError as exc:
-        _record_auth_error(conn, exc, ts)
+        _record_auth_error(conn, exc, ts, config)
         raise
 
     adapter = FinTSAdapter()
@@ -507,7 +566,7 @@ def run_login(
                 "No pending bank approval found (or it expired). "
                 "Start again with `savingstracker sync login`."
             )
-            _record_auth_error(conn, err, ts)
+            _record_auth_error(conn, err, ts, config)
             raise err
 
         tan_value = "" if confirm else (code or "")
@@ -553,15 +612,15 @@ def run_login(
             err = _classify_exception(
                 exc, prefix="TAN verification failed", friendly=_friendly_tan_error(exc)
             )
-            _record_auth_error(conn, err, ts)
+            _record_auth_error(conn, err, ts, config)
             if pending["kind"] in ("sync_once", "backfill"):
-                _record_sync_error(conn, err, ts)
+                _record_sync_error(conn, err, ts, config)
             raise err from exc
 
         if conn is not None:
             st.set_sync_state(
                 conn,
-                "bank_auth",
+                config.state_key("bank_auth"),
                 {
                     "status": "signed_in",
                     "bank_blz": config.bank_blz,
@@ -573,7 +632,7 @@ def run_login(
             if sync_summary is not None:
                 st.set_sync_state(
                     conn,
-                    "sync_status",
+                    config.state_key("sync_status"),
                     {
                         "ok": True,
                         "last_synced_at": ts.isoformat(),
@@ -622,7 +681,7 @@ def run_login(
                 if conn is not None:
                     st.set_sync_state(
                         conn,
-                        "bank_auth",
+                        config.state_key("bank_auth"),
                         {
                             "status": "mfa_required",
                             "bank_blz": config.bank_blz,
@@ -646,13 +705,13 @@ def run_login(
         st.save_fints_state(config.state_dir, blob)
     except Exception as exc:
         err = _classify_exception(exc, prefix="FinTS login failed")
-        _record_auth_error(conn, err, ts)
+        _record_auth_error(conn, err, ts, config)
         raise err from exc
 
     if conn is not None:
         st.set_sync_state(
             conn,
-            "bank_auth",
+            config.state_key("bank_auth"),
             {
                 "status": "signed_in",
                 "bank_blz": config.bank_blz,
@@ -694,8 +753,8 @@ def run_sync_once(
     try:
         config.require_credentials()
     except AuthRequiredError as exc:
-        _record_auth_error(conn, exc, ts)
-        _record_sync_error(conn, exc, ts)
+        _record_auth_error(conn, exc, ts, config)
+        _record_sync_error(conn, exc, ts, config)
         raise
 
     adapter = FinTSAdapter()
@@ -722,7 +781,7 @@ def run_sync_once(
                 )
                 st.set_sync_state(
                     conn,
-                    "bank_auth",
+                    config.state_key("bank_auth"),
                     {
                         "status": "mfa_required",
                         "bank_blz": config.bank_blz,
@@ -772,13 +831,13 @@ def run_sync_once(
     except Exception as exc:
         err = _classify_exception(exc, prefix="FinTS sync failed")
         if isinstance(err, AuthRequiredError):
-            _record_auth_error(conn, err, ts)
-        _record_sync_error(conn, err, ts)
+            _record_auth_error(conn, err, ts, config)
+        _record_sync_error(conn, err, ts, config)
         raise err from exc
 
     st.set_sync_state(
         conn,
-        "sync_status",
+        config.state_key("sync_status"),
         {
             "ok": True,
             "last_synced_at": ts.isoformat(),
@@ -809,7 +868,7 @@ def run_backfill(
 ) -> ImportSummary:
     """Resumable historical import across accounts; persists completed IBANs in ``sync_state``."""
     ts = now or st.utc_now()
-    prev = None if restart else st.get_sync_state(conn, "backfill")
+    prev = None if restart else st.get_sync_state(conn, config.state_key("backfill"))
     done_ibans: set[str] = set()
     if (
         prev
@@ -836,7 +895,7 @@ def run_backfill(
     summary.completed_ibans = all_done
     st.set_sync_state(
         conn,
-        "backfill",
+        config.state_key("backfill"),
         {
             "since": since.isoformat(),
             "until": until.isoformat() if until else None,
@@ -857,19 +916,16 @@ def status_report(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Read-only status report from Postgres and token_dir (makes zero bank network calls)."""
-    sync_status = st.get_sync_state(conn, "sync_status") or {}
-    bank_auth = st.get_sync_state(conn, "bank_auth") or {}
-    backfill = st.get_sync_state(conn, "backfill") or {}
-
-    acc_row = conn.execute("SELECT COUNT(*) AS n FROM accounts WHERE is_active").fetchone()
-    tx_row = conn.execute(
-        "SELECT COUNT(*) AS n, MAX(transaction_date) AS latest FROM transactions"
-    ).fetchone()
+    sync_status = st.get_sync_state(conn, config.state_key("sync_status")) or {}
+    bank_auth = st.get_sync_state(conn, config.state_key("bank_auth")) or {}
+    backfill = st.get_sync_state(conn, config.state_key("backfill")) or {}
 
     pending = st.load_tan_pending(config.state_dir, now=now)
     has_state = st.fints_state_path(config.state_dir).is_file()
 
     return {
+        "bank_id": config.bank_id,
+        "bank_type": config.kind,
         "bank_blz": config.bank_blz or None,
         "bank_name": config.bank_name,
         "fints_url": config.fints_url,
@@ -881,6 +937,17 @@ def status_report(
         "auth": bank_auth,
         "sync": sync_status,
         "backfill": backfill,
+        **database_totals(conn),
+    }
+
+
+def database_totals(conn: psycopg.Connection[Any]) -> dict[str, Any]:
+    """Account / transaction counts shared by every bank's status report."""
+    acc_row = conn.execute("SELECT COUNT(*) AS n FROM accounts WHERE is_active").fetchone()
+    tx_row = conn.execute(
+        "SELECT COUNT(*) AS n, MAX(transaction_date) AS latest FROM transactions"
+    ).fetchone()
+    return {
         "accounts_count": int(acc_row["n"]) if acc_row else 0,
         "transactions_count": int(tx_row["n"]) if tx_row else 0,
         "latest_transaction_date": (
@@ -891,9 +958,16 @@ def status_report(
 
 def status_text(report: dict[str, Any]) -> str:
     """Human-readable summary of :func:`status_report`."""
-    lines = [
-        f"bank: {report['bank_name']} (BLZ {report['bank_blz'] or 'unset'})",
-        f"fints_state: {'present' if report['has_fints_state'] else 'absent'}",
+    if report.get("bank_type") == "traderepublic":
+        session = "present" if report.get("has_session") else "absent"
+        lines = [f"bank: {report['bank_name']} [{report.get('bank_id')}]", f"session: {session}"]
+    else:
+        lines = [
+            f"bank: {report['bank_name']} (BLZ {report['bank_blz'] or 'unset'})"
+            + (f" [{report['bank_id']}]" if report.get("bank_id") not in (None, DEFAULT_BANK_ID) else ""),
+            f"fints_state: {'present' if report['has_fints_state'] else 'absent'}",
+        ]
+    lines += [
         f"tan_pending: {'yes' if report['tan_pending'] else 'no'}",
         f"accounts: {report['accounts_count']}, transactions: {report['transactions_count']}",
     ]

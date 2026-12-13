@@ -15,6 +15,10 @@ from savingstracker.banking.adapters.base import (
     BankAdapter,
     RawTransaction,
 )
+from savingstracker.banking.banks import (  # noqa: F401  (KNOWN_FINTS_URLS re-exported)
+    KNOWN_FINTS_URLS,
+    resolve_fints_url,
+)
 from savingstracker.config import settings
 
 logger = logging.getLogger(__name__)
@@ -24,16 +28,6 @@ _LEGACY_DKB_HOSTS = (
     "fints.banking-dkb.de",
     "banking-dkb.s-fints-pt-dkb.de",
 )
-
-# Known FinTS/HBCI Server Endpoints for major German Banks
-KNOWN_FINTS_URLS = {
-    "12030000": DKB_FINTS_URL,                              # DKB (Deutsche Kreditbank)
-    "10070024": "https://fints.deutsche-bank.de/fints",     # Deutsche Bank
-    "37010060": "https://hbci.postbank.de/hbci",            # Postbank
-    "50010517": "https://fints.ing.de/fints/",               # ING
-    "10040000": "https://fints.commerzbank.de/fints/",      # Commerzbank
-    "70020270": "https://hbci-01.hypovereinsbank.de/hbci",   # HypoVereinsbank
-}
 
 # DKB migrated to mechanism 940 (Decoupled / DKB App) in late 2024
 PREFERRED_TAN_MECHANISMS = ("940", "921", "922", "911")
@@ -71,9 +65,9 @@ class FinTSAdapter(BankAdapter):
         if fints_url and any(host in fints_url for host in _LEGACY_DKB_HOSTS):
             logger.info("Rewriting legacy DKB FinTS URL to %s", DKB_FINTS_URL)
             return DKB_FINTS_URL
-        if not fints_url or "example.com" in fints_url or "localhost" in fints_url:
-            return KNOWN_FINTS_URLS.get(bank_blz, DKB_FINTS_URL)
-        return fints_url
+        if fints_url and ("example.com" in fints_url or "localhost" in fints_url):
+            fints_url = ""
+        return resolve_fints_url(bank_blz, fints_url)
 
     def _create_client(
         self, bank_blz: str, fints_url: str, login_name: str, pin: str

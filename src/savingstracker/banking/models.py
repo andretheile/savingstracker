@@ -26,9 +26,11 @@ class BankConnection(UUIDMixin, TimestampMixin, Base):
         String(512), nullable=False
     )  # Encrypted at application layer
     pin_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Encrypted app session (Trade Republic cookies) so a sync needs no new approval.
+    session_state_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     adapter_type: Mapped[str] = mapped_column(
         String(32), nullable=False, default="fints"
-    )  # fints | csv
+    )  # fints | traderepublic
 
     # Sync state
     last_synced_at: Mapped[datetime | None] = mapped_column(

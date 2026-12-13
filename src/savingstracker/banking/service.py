@@ -15,16 +15,24 @@ from savingstracker.accounts.service import create_account, find_account_by_iban
 from savingstracker.banking.adapters.base import AuthResult
 from savingstracker.banking.adapters.fints_adapter import FinTSAdapter
 from savingstracker.banking.models import BankConnection
+from savingstracker.banking.traderepublic_web import (
+    TR_ADAPTER,
+    TRState,
+    TRWebSession,
+    approval_message,
+    role_flags,
+)
 from savingstracker.classification.service import reclassify_user_transactions
 from savingstracker.core.cache import rate_limit_check
 from savingstracker.core.security import decrypt_field, encrypt_field
+from savingstracker.insights.service import set_securities_value, snapshot_user_accounts
 from savingstracker.transactions.models import Transaction
 from savingstracker.transactions.service import add_transaction
 
 logger = logging.getLogger(__name__)
 
-# Live FinTS clients waiting for DKB app approval (chat / /sync).
-_pending_syncs: dict[str, dict[str, Any]] = {}
+# Logins waiting for banking-app approval (chat / /sync), several banks per household.
+_pending_syncs: dict[str, list[dict[str, Any]]] = {}
 
 
 def import_since_date(today: date | None = None) -> date:
@@ -49,19 +57,36 @@ def connection_pin(conn: BankConnection) -> str:
 
 
 def put_pending_sync(user_id: uuid.UUID, payload: dict[str, Any]) -> None:
-    _pending_syncs[str(user_id)] = payload
+    _pending_syncs.setdefault(str(user_id), []).append(payload)
+
+
+def get_pending_syncs(user_id: uuid.UUID) -> list[dict[str, Any]]:
+    return list(_pending_syncs.get(str(user_id)) or [])
 
 
 def get_pending_sync(user_id: uuid.UUID) -> dict[str, Any] | None:
-    return _pending_syncs.get(str(user_id))
+    items = _pending_syncs.get(str(user_id)) or []
+    return items[0] if items else None
 
 
-def pop_pending_sync(user_id: uuid.UUID) -> dict[str, Any] | None:
-    return _pending_syncs.pop(str(user_id), None)
+def pop_pending_syncs(user_id: uuid.UUID) -> list[dict[str, Any]]:
+    return _pending_syncs.pop(str(user_id), None) or []
 
 
 def clear_pending_syncs() -> None:
+    for items in _pending_syncs.values():
+        for item in items:
+            web = item.get("tr_session")
+            if web is not None:
+                web.close()
     _pending_syncs.clear()
+
+
+def connection_login(conn: BankConnection) -> str:
+    try:
+        return decrypt_field(conn.login_name)
+    except (ValueError, RuntimeError):
+        return ""
 
 
 async def list_active_connections(
@@ -85,13 +110,15 @@ async def upsert_bank_connection(
     pin: str | None = None,
     adapter_type: str = "fints",
 ) -> BankConnection:
-    """Create or update the household's FinTS connection, storing an encrypted PIN."""
+    """Create or update a bank login (one per bank and login name), storing an encrypted PIN."""
     stmt = select(BankConnection).where(
         BankConnection.user_id == user_id,
         BankConnection.bank_blz == bank_blz,
         BankConnection.is_active.is_(True),
     )
-    conn = (await session.execute(stmt)).scalars().first()
+    same_bank = list((await session.execute(stmt)).scalars().all())
+    # Two people in one household can each link their own login at the same bank.
+    conn = next((c for c in same_bank if connection_login(c) == login_name), None)
     if conn is None:
         conn = BankConnection(
             user_id=user_id,
@@ -214,15 +241,144 @@ async def complete_tan_sync(
     return True, _sync_message(summary, after_tan=True)
 
 
+def _combine(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """One answer for chat, Telegram and the web: approval wins, so the user can confirm."""
+    if not results:
+        return {"status": "no_connection", "message": "No active bank connection."}
+    if len(results) == 1:
+        return results[0]
+    waiting = [r for r in results if r["status"] == "needs_approval"]
+    combined: dict[str, Any] = {
+        "status": "needs_approval" if waiting else "multi",
+        "connections": results,
+        "message": "\n".join(f"{r.get('bank') or 'Bank'}: {r.get('message', r['status'])}" for r in results),
+    }
+    if waiting:
+        combined["bank"] = ", ".join(str(r.get("bank") or "Bank") for r in waiting)
+    return combined
+
+
+async def _tr_session_for(conn: BankConnection) -> TRWebSession:
+    return TRWebSession(connection_login(conn), connection_pin(conn), TRState.decrypt(conn.session_state_encrypted))
+
+
+async def import_traderepublic(
+    session: AsyncSession,
+    conn: BankConnection,
+    web: TRWebSession,
+    since: date | None = None,
+) -> dict[str, Any]:
+    """Fetch Trade Republic cash, bookings and depot value with a signed-in session."""
+    since_date = since or import_since_date()
+    conn.sync_status = "syncing"
+    await session.flush()
+    data = await web.fetch(since_date)
+    is_depot, household = role_flags(web.state.role)
+
+    acc = await find_account_by_iban(session, data.account_key, user_id=conn.user_id)
+    if acc is None:
+        acc = await create_account(
+            session=session,
+            user_id=conn.user_id,
+            name=conn.bank_name or "Trade Republic",
+            iban=data.account_key,
+            currency=data.currency,
+            initial_balance=float(data.balance) if data.balance is not None else 0.0,
+            is_depot=is_depot,
+            include_in_household=household,
+        )
+    web.state.account_iban = data.account_key
+
+    imported = 0
+    for r_tx in data.transactions:
+        try:
+            await add_transaction(
+                session=session,
+                user_id=conn.user_id,
+                account_id=acc.id,
+                tx_date=r_tx.transaction_date,
+                amount=r_tx.amount,
+                description=r_tx.description,
+                counterparty=r_tx.counterparty,
+                reference=r_tx.reference,
+                bank_connection_id=conn.id,
+                auto_classify=True,
+                external_id=r_tx.external_id,
+            )
+            imported += 1
+        except ValueError:
+            pass
+    if data.balance is not None:
+        tx_sum = (
+            await session.execute(
+                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
+                    Transaction.account_id == acc.id
+                )
+            )
+        ).scalar() or 0
+        acc.initial_balance = data.balance - Decimal(str(tx_sum))
+    await set_securities_value(session, acc, data.securities_value)
+
+    classified = await reclassify_user_transactions(session, conn.user_id)
+    await snapshot_user_accounts(session, conn.user_id)
+    conn.session_state_encrypted = web.state.encrypt()
+    conn.sync_status = "idle"
+    conn.last_synced_at = datetime.now(UTC)
+    conn.last_error = None
+    await session.flush()
+    return {
+        "accounts": 1,
+        "new_transactions": imported,
+        "classified": classified,
+        "since": str(since_date),
+        "securities_value": float(data.securities_value) if data.securities_value is not None else None,
+    }
+
+
+async def _sync_traderepublic(
+    session: AsyncSession, user_id: uuid.UUID, conn: BankConnection
+) -> dict[str, Any]:
+    bank = conn.bank_name or "Trade Republic"
+    rate_key = f"rate_limit:bank_sync:{conn.id}"
+    if not await rate_limit_check(rate_key, max_calls=1, window_seconds=3600):
+        return {"status": "error", "bank": bank, "message": "Rate limit: one sync per hour."}
+    try:
+        web = await _tr_session_for(conn)
+    except Exception as exc:  # noqa: BLE001 - e.g. the optional extra is missing
+        return {"status": "error", "bank": bank, "message": str(exc)}
+    try:
+        if await web.resume():
+            summary = await import_traderepublic(session, conn, web)
+            web.close()
+            return {"status": "synced", "bank": bank, "message": _sync_message(summary)}
+        pending = await web.start_login()
+    except Exception as exc:  # noqa: BLE001 - network / API changes surface as text
+        web.close()
+        conn.sync_status = "error"
+        conn.last_error = str(exc)
+        await session.flush()
+        return {"status": "error", "bank": bank, "message": f"Trade Republic: {exc}"}
+    if pending.get("needs_authenticator"):
+        web.close()
+        return {"status": "error", "bank": bank, "message": approval_message(bank, True)}
+    conn.session_state_encrypted = web.state.encrypt()
+    put_pending_sync(
+        user_id,
+        {"connection_id": conn.id, "kind": TR_ADAPTER, "tr_session": web, "tr_pending": pending, "bank_name": bank},
+    )
+    return {"status": "needs_approval", "bank": bank, "message": approval_message(bank, False)}
+
+
 async def start_household_sync(session: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
-    """Start a FinTS refresh for chat or /sync. Never asks for a PIN."""
-    pending = get_pending_sync(user_id)
-    if pending:
+    """Refresh every linked bank for chat, /sync or the web. Never asks for a PIN."""
+    waiting = get_pending_syncs(user_id)
+    if waiting:
+        banks = ", ".join(str(p.get("bank_name") or "your bank") for p in waiting)
         return {
             "status": "needs_approval",
-            "bank": pending.get("bank_name") or "DKB",
+            "bank": banks,
             "message": (
-                "A bank login is already waiting. Approve it in the DKB app, "
+                f"A bank login is already waiting ({banks}). Approve it in the banking app, "
                 "then confirm the sync. Do not type a PIN or TAN."
             ),
         }
@@ -251,6 +407,10 @@ async def start_household_sync(session: AsyncSession, user_id: uuid.UUID) -> dic
             )
             continue
 
+        if conn.adapter_type == TR_ADAPTER:
+            results.append(await _sync_traderepublic(session, user_id, conn))
+            continue
+
         ok, msg, auth = await sync_bank_connection(session, conn.id, pin)
         if not ok:
             results.append({"status": "error", "bank": conn.bank_name, "message": msg})
@@ -269,41 +429,69 @@ async def start_household_sync(session: AsyncSession, user_id: uuid.UUID) -> dic
                     "status": "needs_approval",
                     "bank": conn.bank_name,
                     "message": (
-                        "Approve the login in the DKB banking app, then confirm the bank sync. "
+                        f"Approve the login in the {conn.bank_name or 'banking'} app, then confirm the bank sync. "
                         "Do not type a PIN or TAN."
                     ),
                 }
             )
-            break
+            continue
         results.append({"status": "synced", "bank": conn.bank_name, "message": msg})
 
-    if len(results) == 1:
-        return results[0]
-    if not results:
-        return {"status": "no_connection", "message": "No active bank connection."}
-    return {"status": "multi", "connections": results}
+    return _combine(results)
 
 
 async def confirm_household_sync(session: AsyncSession, user_id: uuid.UUID) -> dict[str, Any]:
-    """Finish a sync after the user approved the login in the banking app."""
-    pending = get_pending_sync(user_id)
-    if not pending:
+    """Finish every login waiting for banking-app approval."""
+    waiting = pop_pending_syncs(user_id)
+    if not waiting:
         return {
             "status": "idle",
             "message": "No bank login is waiting. Ask to refresh bank data first.",
         }
 
-    ok, msg = await complete_tan_sync(
-        session,
-        pending["connection_id"],
-        pending["session_data"],
-        "",
-    )
-    if not ok:
-        return {"status": "error", "bank": pending.get("bank_name"), "message": msg}
+    results: list[dict[str, Any]] = []
+    retry: list[dict[str, Any]] = []
+    for pending in waiting:
+        bank = pending.get("bank_name")
+        if pending.get("kind") == TR_ADAPTER:
+            web: TRWebSession = pending["tr_session"]
+            conn = await session.get(BankConnection, pending["connection_id"])
+            try:
+                await web.complete_login(pending["tr_pending"], None)
+                if conn is None:
+                    raise RuntimeError("Bank connection not found.")
+                summary = await import_traderepublic(session, conn, web)
+                results.append({"status": "synced", "bank": bank, "message": _sync_message(summary, after_tan=True)})
+                web.close()
+            except Exception as exc:  # noqa: BLE001 - not yet approved, expired, API change
+                text = str(exc)
+                if "expired" in text.lower() or conn is None:
+                    web.close()
+                    results.append({"status": "error", "bank": bank, "message": f"Trade Republic: {text}"})
+                else:
+                    retry.append(pending)
+                    results.append(
+                        {
+                            "status": "needs_approval",
+                            "bank": bank,
+                            "message": f"Not approved yet ({text}). Approve in the Trade Republic app, then confirm again.",
+                        }
+                    )
+            continue
 
-    pop_pending_sync(user_id)
-    return {"status": "synced", "bank": pending.get("bank_name"), "message": msg}
+        ok, msg = await complete_tan_sync(
+            session,
+            pending["connection_id"],
+            pending["session_data"],
+            "",
+        )
+        if not ok:
+            retry.append(pending)  # the bank dialog may still accept a later confirmation
+        results.append({"status": "synced" if ok else "error", "bank": bank, "message": msg})
+
+    for pending in retry:
+        put_pending_sync(user_id, pending)
+    return _combine(results)
 
 
 def _sync_message(summary: dict[str, Any], after_tan: bool = False) -> str:
@@ -391,6 +579,7 @@ async def _execute_import(
 
         classified = await reclassify_user_transactions(session, conn.user_id)
         logger.info("Auto-classified %d transactions after sync", classified)
+        await snapshot_user_accounts(session, conn.user_id)
 
         conn.sync_status = "idle"
         conn.last_synced_at = datetime.now(UTC)

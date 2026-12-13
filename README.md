@@ -9,7 +9,9 @@ Live production is typically served at `https://savings.tradercouncil.app` behin
 ## What it does
 
 - **Web dashboard** — Overview, chat, projections, KPIs, banking, transactions, settings. Sign in with Google. A household is one shared `users` row; invite extra emails from Settings instead of creating a second dashboard.
-- **Bank sync** — Link a bank in Banking (PIN is stored encrypted). Later, **Sync** in the header, Telegram `/sync`, or chat can refresh without asking for the PIN again. DKB usually needs app approval, then **I approved it** / `/syncconfirm`.
+- **Bank sync** — Link one or more banks in Banking: ~35 FinTS banks are built in (DKB, ING, comdirect, Sparkassen, Volksbanken, …), any other FinTS bank works with its URL, and Trade Republic is supported through its unofficial app API. PINs are stored encrypted. Later, **Sync** in the header, Telegram `/sync`, or chat refreshes every linked bank without asking for the PIN again; approve the logins in the banking apps, then **I approved it** / `/syncconfirm`.
+- **File import** — Banks without FinTS (N26, Revolut, PayPal, credit cards): import their CSV export or CAMT.053 file in Banking → **Import file** or `savingstracker tx import`. Re-importing the same file adds nothing twice.
+- **Net worth, budgets, subscriptions** — The Overview shows net worth over time (cash + depot securities), monthly budgets per category, and recurring payments with new ones and price increases flagged. Telegram warns daily (07:30) when a budget reaches 80% or 100% and when a subscription appears or gets more expensive.
 - **Household vs personal vs depot** — Savings-rate totals use household accounts only. Mark salary accounts as personal so transfers in count as income. Mark or register a depot IBAN so giro↔depot moves become transfers, not spending.
 - **Classification** — Priority-ordered rules (`contains`, `equals`, `regex`, `gt`, `lt`). You can recategorize or exclude rows in the transactions table.
 - **KPIs** — Safe `asteval` formulas such as `pct(net_cashflow, total_income)`. Built-ins plus custom metrics in the KPIs tab or `/newkpi`.
@@ -227,7 +229,21 @@ echo OK | savingstracker sync login --bank tr --code - --json  # or the 6-digit 
 savingstracker sync once --budget-s 25 --json              # all banks; `banks` array per bank
 ```
 
-**Trade Republic has no official banking interface.** Its sync uses Trade Republic's private app API through the [`pytr`](https://github.com/pytr-org/pytr) library (`pip install "savingstracker[traderepublic]"`), signing in the way Trade Republic's web app does. It is read-only (cash balance and timeline bookings; no orders or payouts), but it is unofficial: it can stop working when Trade Republic changes its apps, and using it is at your own risk under Trade Republic's terms. Buys, sells, savings plans, round-ups and saveback are booked as **Depot Transfer**, so they never count as spending. The web Banking page still connects FinTS banks only.
+**Trade Republic has no official banking interface.** Its sync uses Trade Republic's private app API through the [`pytr`](https://github.com/pytr-org/pytr) library (`pip install "savingstracker[traderepublic]"`), signing in the way Trade Republic's web app does. It is read-only (cash balance and timeline bookings; no orders or payouts), but it is unofficial: it can stop working when Trade Republic changes its apps, and using it is at your own risk under Trade Republic's terms. Buys, sells, savings plans, round-ups and saveback are booked as **Depot Transfer**, so they never count as spending. In the web app, pick **Trade Republic** in Banking → **Link account**: its session is stored encrypted in Postgres, and a later sync asks for one approval in the Trade Republic app when the session has expired. The depot's market value (last price × position size) is stored with every sync and counted in net worth.
+
+### Statement files, budgets and insights (CLI)
+
+```bash
+savingstracker tx import ~/Downloads/n26.csv --new-account "N26" --json   # CSV (N26, DKB, ING, Revolut, PayPal, Amex, …)
+savingstracker tx import camt053.zip --json                                # CAMT: account matched by the IBAN in the file
+savingstracker account set "N26" --balance 512.40 --json                   # CSV files carry no balance
+savingstracker budget set Groceries 450 --json
+savingstracker budget list --json
+savingstracker insights networth --months 12 --json
+savingstracker insights subscriptions --json
+```
+
+CSV columns are recognised by their (German or English) header names, so most exports need no preset. Pending rows and rows in other currencies are skipped; card statements that list charges as positive amounts (American Express) are inverted automatically (`--invert-sign/--keep-sign` overrides). PayPal top-ups and currency conversions are skipped and only purchases are imported. A credit-card or PayPal account counted in household totals sees each purchase once on the card and once as the bank's settlement debit; mark it **Personal** or exclude the settlement bookings.
 
 ---
 

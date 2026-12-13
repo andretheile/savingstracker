@@ -16,8 +16,8 @@ interface SyncBankModalProps {
 }
 
 export function syncResultCopy(result: SyncResult): string {
-  if (result.status === 'multi' && result.connections?.length) {
-    return result.connections.map((row) => row.message || row.status).join('\n');
+  if (result.connections?.length) {
+    return result.connections.map((row) => `${row.bank ? `${row.bank}: ` : ''}${row.message || row.status}`).join('\n');
   }
   return result.message || result.status;
 }

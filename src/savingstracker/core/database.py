@@ -23,6 +23,7 @@ _MODEL_MODULES: tuple[str, ...] = (
     "savingstracker.auth.models",
     "savingstracker.banking.models",
     "savingstracker.classification.models",
+    "savingstracker.insights.models",
     "savingstracker.kpis.models",
     "savingstracker.projections.models",
     "savingstracker.scheduler.models",
@@ -184,11 +185,32 @@ async def ensure_schema() -> None:
                 )
             )
 
+        if acc_cols and "securities_value" not in acc_cols:
+            await conn.execute(text("ALTER TABLE accounts ADD COLUMN securities_value NUMERIC(14, 2)"))
+        if acc_cols and "securities_value_at" not in acc_cols:
+            ts_type = "TIMESTAMPTZ" if dialect == "postgresql" else "DATETIME"
+            await conn.execute(text(f"ALTER TABLE accounts ADD COLUMN securities_value_at {ts_type}"))
+
         bank_cols = await conn.run_sync(lambda c: column_names(c, "bank_connections"))
         if bank_cols and "pin_encrypted" not in bank_cols:
             await conn.execute(
                 text("ALTER TABLE bank_connections ADD COLUMN pin_encrypted TEXT")
             )
+        if bank_cols and "session_state_encrypted" not in bank_cols:
+            await conn.execute(
+                text("ALTER TABLE bank_connections ADD COLUMN session_state_encrypted TEXT")
+            )
+        if bank_cols:
+            from savingstracker.banking.banks import LEGACY_FINTS_URLS
+
+            for old, new in LEGACY_FINTS_URLS.items():
+                await conn.execute(
+                    text(
+                        "UPDATE bank_connections SET fints_url = :new "
+                        "WHERE fints_url = :old OR fints_url = :old_slash"
+                    ),
+                    {"new": new, "old": old, "old_slash": old + "/"},
+                )
 
         user_cols = await conn.run_sync(lambda c: column_names(c, "users"))
         user_alters = {

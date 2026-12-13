@@ -38,6 +38,7 @@ from savingstracker.core.database import (
     get_engine,
     get_standalone_session,
 )
+from savingstracker.insights.router import router as insights_router
 from savingstracker.kpis.router import router as kpis_router
 from savingstracker.kpis.service import ensure_builtin_kpis_seeded
 from savingstracker.llm.router import router as llm_router
@@ -121,6 +122,7 @@ app.include_router(projections_router, prefix="/api", dependencies=[Depends(requ
 app.include_router(balance_sheets_router, prefix="/api", dependencies=[Depends(require_login)])
 app.include_router(telegram_router, prefix="/api", dependencies=[Depends(require_login)])
 app.include_router(llm_router, prefix="/api", dependencies=[Depends(require_login)])
+app.include_router(insights_router, prefix="/api", dependencies=[Depends(require_login)])
 
 
 @app.get("/api/health")

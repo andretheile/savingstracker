@@ -120,6 +120,9 @@ tables = [
     "projection_snapshots", # computed nominal & real projections
     "monthly_reports",      # stored monthly financial digests
     "sync_state",           # JSONB bookkeeping (sync_status, bank_auth, backfill progress)
+    "account_value_snapshots", # daily cash balance + depot securities value per account (net worth history)
+    "budgets",              # monthly spending limit per expense category
+    "alert_log",            # budget / subscription alerts already sent (one row per alert key)
 ]
 
 [database.view_columns]
@@ -139,6 +142,9 @@ account_balances = [
     "balance",
     "transaction_count",
     "last_transaction_date",
+    "securities_value",    # depot market value (null when unknown / not a depot)
+    "securities_value_at",
+    "total_value",         # balance + securities_value
 ]
 transactions_enriched = [
     "id",
@@ -258,6 +264,15 @@ kpi_list = ["savingstracker", "kpi", "list", "--json"]
 kpi_validate = ["savingstracker", "kpi", "validate", "{formula}", "--json"]
 kpi_add = ["savingstracker", "kpi", "add", "--name", "{name}", "--formula", "{formula}", "--unit", "{unit}", "--json"]
 kpi_eval = ["savingstracker", "kpi", "eval", "--json"]
+# Bank statement files (CSV exports, CAMT .xml/.zip) for banks without FinTS; re-imports dedupe.
+tx_import = ["savingstracker", "tx", "import", "{path}", "--account", "{account}", "--json"]
+tx_import_new_account = ["savingstracker", "tx", "import", "{path}", "--new-account", "{name}", "--json"]
+account_set_balance = ["savingstracker", "account", "set", "{account}", "--balance", "{amount}", "--json"]
+budget_list = ["savingstracker", "budget", "list", "--json"]
+budget_set = ["savingstracker", "budget", "set", "{category_name}", "{monthly_limit}", "--json"]
+budget_remove = ["savingstracker", "budget", "remove", "{category_name}", "--json"]
+insights_networth = ["savingstracker", "insights", "networth", "--months", "{months}", "--json"]
+insights_subscriptions = ["savingstracker", "insights", "subscriptions", "--json"]
 
 [commands.exit_codes]
 ok = 0

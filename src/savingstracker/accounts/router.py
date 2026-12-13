@@ -155,3 +155,30 @@ async def api_set_account_depot(
     await db.flush()
     await reclassify_user_transactions(db, acc.user_id)
     return acc
+
+
+class AccountBalanceUpdate(BaseModel):
+    balance: Decimal
+
+
+@router.patch("/{account_id}/balance", response_model=AccountBalanceResponse)
+async def api_set_account_balance(
+    account_id: uuid.UUID,
+    data: AccountBalanceUpdate,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    """Set today's balance (imported card / cash accounts); earlier balances shift with it."""
+    from savingstracker.insights.service import snapshot_user_accounts
+
+    acc = (await db.execute(select(Account).where(Account.id == account_id))).scalar_one_or_none()
+    if not acc or acc.user_id != user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Account not found")
+    current = await get_account_balance(db, acc.id)
+    acc.initial_balance = Decimal(str(acc.initial_balance or 0)) + (data.balance - current)
+    await db.flush()
+    await snapshot_user_accounts(db, user.id)
+    return AccountBalanceResponse(
+        **AccountResponse.model_validate(acc).model_dump(),
+        current_balance=await get_account_balance(db, acc.id),
+    )

@@ -61,7 +61,7 @@ async def syncconfirm_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     if user is None:
         return
 
-    await update.effective_message.reply_text("Waiting for DKB app approval, then importing…")
+    await update.effective_message.reply_text("Waiting for the banking-app approval, then importing…")
     async with get_standalone_session() as session:
         result = await confirm_household_sync(session, user.id)
         await session.commit()

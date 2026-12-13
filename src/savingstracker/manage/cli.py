@@ -29,6 +29,15 @@ from savingstracker.classification.service import (
 )
 from savingstracker.cli import JsonOption, emit, fail
 from savingstracker.core.database import open_cli_session
+from savingstracker.insights.service import (
+    BudgetError,
+    budget_statuses,
+    delete_budget,
+    detect_recurring_payments,
+    net_worth_history,
+    set_budget,
+    snapshot_user_accounts,
+)
 from savingstracker.kpis.engine import kpi_engine
 from savingstracker.kpis.models import KPIDefinition, KPISnapshot
 from savingstracker.kpis.service import (
@@ -55,7 +64,17 @@ kpi_app = typer.Typer(
 )
 app.add_typer(tx_app, name="tx")
 app.add_typer(account_app, name="account")
+budget_app = typer.Typer(
+    help="Monthly spending limits per expense category.",
+    no_args_is_help=True,
+)
+insights_app = typer.Typer(
+    help="Net worth over time and recurring payments (subscriptions).",
+    no_args_is_help=True,
+)
 app.add_typer(kpi_app, name="kpi")
+app.add_typer(budget_app, name="budget")
+app.add_typer(insights_app, name="insights")
 
 
 async def _get_or_create_household(session: AsyncSession) -> User:
@@ -421,11 +440,25 @@ def account_set(
         typer.Option("--depot/--no-depot", help="Mark or unmark account as a securities depot."),
     ] = None,
     name: Annotated[str | None, typer.Option("--name", help="Optional new display name.")] = None,
+    balance: Annotated[
+        str | None,
+        typer.Option("--balance", help="Set today's balance (e.g. for imported card or cash accounts)."),
+    ] = None,
     json_out: JsonOption = False,
 ) -> None:
-    """Update household/personal/depot flags on an account, reclassify, and refresh KPIs."""
-    if household is None and depot is None and name is None:
-        raise fail("Provide at least one of --household/--personal, --depot/--no-depot, or --name", as_json=json_out, code=2)
+    """Update household/personal/depot flags, name or balance; reclassify and refresh KPIs."""
+    if household is None and depot is None and name is None and balance is None:
+        raise fail(
+            "Provide at least one of --household/--personal, --depot/--no-depot, --name or --balance",
+            as_json=json_out,
+            code=2,
+        )
+    target_balance: Decimal | None = None
+    if balance is not None:
+        try:
+            target_balance = Decimal(balance.strip().replace(",", "."))
+        except InvalidOperation as exc:
+            raise fail(f"--balance: invalid decimal {balance!r}", as_json=json_out, code=2) from exc
 
     async def _run() -> dict[str, Any]:
         async with open_cli_session() as session:
@@ -442,7 +475,14 @@ def account_set(
                     acc.include_in_household = False
             if name is not None and name.strip():
                 acc.name = name.strip()
+            if target_balance is not None:
+                current = await get_account_balance(session, acc.id)
+                acc.initial_balance = Decimal(str(acc.initial_balance or 0)) + (
+                    target_balance - current
+                )
             await session.flush()
+            if target_balance is not None:
+                await snapshot_user_accounts(session, user.id)
 
             reclassified = await reclassify_user_transactions(session, user.id)
             p_start, p_end = month_bounds()
@@ -710,3 +750,245 @@ def kpi_eval(
 
     lines = [f"{k['name']}: {k['value']:.2f}{k['unit']}" for k in items]
     emit(items, as_json=json_out, text="\n".join(lines) or "no KPIs evaluated")
+
+
+# ── tx import ──────────────────────────────────────────────────────────────
+
+
+@tx_app.command("import")
+def tx_import(
+    path: Annotated[
+        str, typer.Argument(help="CSV export, CAMT .xml, or .zip of CAMT files ('-' reads stdin).")
+    ],
+    account: Annotated[
+        str | None,
+        typer.Option("--account", help="Account UUID, IBAN, or exact name to import into."),
+    ] = None,
+    new_account: Annotated[
+        str | None,
+        typer.Option("--new-account", help="Create an account with this name for the bookings."),
+    ] = None,
+    iban: Annotated[
+        str | None, typer.Option("--iban", help="IBAN for the new account (optional).")
+    ] = None,
+    personal: Annotated[
+        bool, typer.Option("--personal", help="New account: keep it out of household totals.")
+    ] = False,
+    invert_sign: Annotated[
+        bool | None,
+        typer.Option(
+            "--invert-sign/--keep-sign",
+            help="Flip signs (card statements that list charges as positive). Auto-detected for Amex.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="Only parse and report; store nothing.")
+    ] = False,
+    json_out: JsonOption = False,
+) -> None:
+    """Import bookings from a bank's CSV or CAMT export (for banks without FinTS)."""
+    import sys
+    from pathlib import Path
+
+    from savingstracker.transactions.importers import (
+        ImportFileError,
+        import_statement,
+        parse_statement,
+    )
+
+    try:
+        if path == "-":
+            data, filename = sys.stdin.buffer.read(), ""
+        else:
+            file = Path(path).expanduser()
+            data, filename = file.read_bytes(), file.name
+        parsed = parse_statement(data, filename, invert_sign=invert_sign)
+    except (OSError, ImportFileError) as exc:
+        raise fail(str(exc), as_json=json_out, code=2 if isinstance(exc, OSError) else 1) from exc
+
+    if dry_run:
+        result: dict[str, Any] = {
+            "dry_run": True,
+            "source": parsed.source,
+            "account_iban": parsed.account_iban,
+            "currency": parsed.currency,
+            "rows": len(parsed.transactions),
+            "skipped": parsed.skipped,
+            "first_date": parsed.first_date.isoformat() if parsed.first_date else None,
+            "last_date": parsed.last_date.isoformat() if parsed.last_date else None,
+            "closing_balance": float(parsed.closing_balance)
+            if parsed.closing_balance is not None
+            else None,
+            "warnings": parsed.warnings,
+        }
+        emit(
+            result,
+            as_json=json_out,
+            text=f"{parsed.source}: {result['rows']} bookings "
+            f"({result['first_date']} to {result['last_date']}), {parsed.skipped} skipped",
+        )
+        return
+
+    async def _run() -> dict[str, Any]:
+        async with open_cli_session() as session:
+            user = await _get_or_create_household(session)
+            acc = None
+            if account:
+                acc = await _find_account(session, user.id, account)
+                if acc is None:
+                    raise LookupError(f"Account not found: {account!r}")
+            res = await import_statement(
+                session,
+                user.id,
+                parsed,
+                account=acc,
+                new_account_name=new_account,
+                new_account_iban=iban,
+                include_in_household=False if personal else None,
+            )
+            return res.to_dict()
+
+    try:
+        out = asyncio.run(_run())
+    except Exception as exc:
+        raise fail(str(exc), as_json=json_out) from exc
+    emit(
+        out,
+        as_json=json_out,
+        text=(
+            f"{out['account_name']}: {out['new_transactions']} new, {out['duplicates']} already "
+            f"imported, {out['skipped']} skipped ({out['source']})"
+            + "".join(f"\nnote: {w}" for w in out["warnings"])
+        ),
+    )
+
+
+# ── budget commands ────────────────────────────────────────────────────────
+
+
+@budget_app.command("list")
+def budget_list(
+    month: Annotated[str | None, typer.Option("--month", help="YYYY-MM (default: this month).")] = None,
+    json_out: JsonOption = False,
+) -> None:
+    """Budgets with this month's spending and status (ok / warning at 80% / over)."""
+    start, _end = _parse_month(month, json_out)
+
+    async def _run() -> list[dict[str, Any]]:
+        async with open_cli_session() as session:
+            user = await _get_or_create_household(session)
+            return [b.to_dict() for b in await budget_statuses(session, user.id, start)]
+
+    try:
+        items = asyncio.run(_run())
+    except Exception as exc:
+        raise fail(str(exc), as_json=json_out) from exc
+    lines = [
+        f"{b['icon']} {b['category_name']}: {b['spent']:.2f} / {b['monthly_limit']:.2f} "
+        f"({b['pct']:.0f}%, {b['status']})"
+        for b in items
+    ]
+    emit(items, as_json=json_out, text="\n".join(lines) or "no budgets")
+
+
+@budget_app.command("set")
+def budget_set(
+    category: Annotated[str, typer.Argument(help="Expense category name, e.g. Groceries.")],
+    monthly_limit: Annotated[str, typer.Argument(help="Monthly limit, e.g. 400.")],
+    json_out: JsonOption = False,
+) -> None:
+    """Create or change a monthly budget for an expense category."""
+
+    async def _run() -> dict[str, Any]:
+        async with open_cli_session() as session:
+            user = await _get_or_create_household(session)
+            await seed_default_categories(session)
+            budget = await set_budget(session, user.id, category, monthly_limit.replace(",", "."))
+            status = next(
+                b for b in await budget_statuses(session, user.id) if b.id == budget.id
+            )
+            return status.to_dict()
+
+    try:
+        out = asyncio.run(_run())
+    except BudgetError as exc:
+        raise fail(str(exc), as_json=json_out, code=2) from exc
+    except Exception as exc:
+        raise fail(str(exc), as_json=json_out) from exc
+    emit(
+        out,
+        as_json=json_out,
+        text=f"Budget {out['category_name']}: {out['monthly_limit']:.2f} a month "
+        f"({out['spent']:.2f} spent this month)",
+    )
+
+
+@budget_app.command("remove")
+def budget_remove(
+    category: Annotated[str, typer.Argument(help="Category name, category id or budget id.")],
+    json_out: JsonOption = False,
+) -> None:
+    """Delete a budget."""
+
+    async def _run() -> bool:
+        async with open_cli_session() as session:
+            user = await _get_or_create_household(session)
+            return await delete_budget(session, user.id, category)
+
+    try:
+        removed = asyncio.run(_run())
+    except Exception as exc:
+        raise fail(str(exc), as_json=json_out) from exc
+    if not removed:
+        raise fail(f"No budget for {category!r}", as_json=json_out)
+    emit({"removed": True, "category": category}, as_json=json_out, text=f"Removed budget {category}")
+
+
+# ── insights commands ──────────────────────────────────────────────────────
+
+
+@insights_app.command("networth")
+def insights_networth(
+    months: Annotated[int, typer.Option("--months", help="Number of month-end points (1-120).")] = 12,
+    json_out: JsonOption = False,
+) -> None:
+    """Net worth (cash + depot securities) at each month end; the last point is today."""
+
+    async def _run() -> list[dict[str, Any]]:
+        async with open_cli_session() as session:
+            user = await _get_or_create_household(session)
+            return [p.to_dict() for p in await net_worth_history(session, user.id, months)]
+
+    try:
+        points = asyncio.run(_run())
+    except Exception as exc:
+        raise fail(str(exc), as_json=json_out) from exc
+    lines = [
+        f"{p['date']}: {p['total']:.2f} (cash {p['cash']:.2f}, securities {p['securities']:.2f})"
+        for p in points
+    ]
+    emit(points, as_json=json_out, text="\n".join(lines) or "no accounts")
+
+
+@insights_app.command("subscriptions")
+def insights_subscriptions(json_out: JsonOption = False) -> None:
+    """Recurring payments found in the last ~13 months, with new ones and price changes."""
+
+    async def _run() -> list[dict[str, Any]]:
+        async with open_cli_session() as session:
+            user = await _get_or_create_household(session)
+            return [p.to_dict() for p in await detect_recurring_payments(session, user.id)]
+
+    try:
+        items = asyncio.run(_run())
+    except Exception as exc:
+        raise fail(str(exc), as_json=json_out) from exc
+    total = sum(i["monthly_cost"] for i in items)
+    lines = [
+        f"{i['name']}: {i['amount']:.2f} {i['cadence']} (~{i['monthly_cost']:.2f}/month)"
+        + (" NEW" if i["is_new"] else "")
+        + (f" price {i['previous_amount']:.2f} -> {i['amount']:.2f}" if i["previous_amount"] else "")
+        for i in items
+    ]
+    lines.append(f"total ~{total:.2f} a month")
+    emit(items, as_json=json_out, text="\n".join(lines))

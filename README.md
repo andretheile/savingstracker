@@ -187,9 +187,18 @@ savingstracker db migrate --json
 savingstracker db status --json
 savingstracker sync login --json              # exit 0 = signed in, exit 3 = TAN / app approval needed
 echo OK | savingstracker sync login --code - --json  # resume via stdin after DKB app approval (or TAN)
-savingstracker sync once --budget-s 25 --json # incremental refresh + classification + live balances
+savingstracker sync once --budget-s 25 --json # incremental refresh + classification + KPI snapshots
 savingstracker sync backfill --since 2025-01-01 --json  # NDJSON progress + summary
 savingstracker sync status --json             # read-only Postgres + token-dir report (no network)
+
+# Local domain mutations (preserve rule learning, reclassification, and KPI refresh):
+savingstracker tx classify <tx-id> "Groceries" --json
+savingstracker tx exclude <tx-id> --json
+savingstracker tx reclassify --json
+savingstracker account set <id-or-iban> --personal --json
+savingstracker account add-depot --iban DE... --name "DKB Depot" --json
+savingstracker kpi add --name "Dining ratio" --formula "pct(category_dining_out_total, total_expense)" --json
+savingstracker kpi eval --json
 ```
 
 ---

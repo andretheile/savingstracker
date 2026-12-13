@@ -141,13 +141,22 @@ async def compute_aggregates_for_period(
     )
 
 
+def month_bounds(reference: date | None = None) -> tuple[date, date]:
+    """Return ``(first_day, last_day)`` for the calendar month containing ``reference``."""
+    ref = reference or date.today()
+    first = ref.replace(day=1)
+    next_month = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+    last = next_month - timedelta(days=1)
+    return first, last
+
+
 async def evaluate_and_save_kpis_for_user(
     session: AsyncSession,
     user_id: uuid.UUID,
     period_start: date,
     period_end: date,
 ) -> Sequence[KPISnapshot]:
-    """Compute all active KPIs (built-in + user defined) for a period and save snapshots."""
+    """Compute all active KPIs (built-in + user defined) for a period and upsert snapshots."""
     await ensure_builtin_kpis_seeded(session)
 
     # Fetch all applicable KPIs
@@ -158,6 +167,16 @@ async def evaluate_and_save_kpis_for_user(
     result_defs = await session.execute(stmt_defs)
     kpi_defs = result_defs.scalars().all()
 
+    # Load existing snapshots for this exact period so repeated syncs update in place.
+    stmt_existing = select(KPISnapshot).where(
+        KPISnapshot.user_id == user_id,
+        KPISnapshot.period_start == period_start,
+        KPISnapshot.period_end == period_end,
+    )
+    existing_by_kpi = {
+        snap.kpi_id: snap for snap in (await session.execute(stmt_existing)).scalars().all()
+    }
+
     aggregates = await compute_aggregates_for_period(session, user_id, period_start, period_end)
 
     snapshots = []
@@ -165,18 +184,26 @@ async def evaluate_and_save_kpis_for_user(
 
     for kpi in kpi_defs:
         res = kpi_engine.compute(kpi.formula, aggregates)
-        snapshot = KPISnapshot(
-            kpi_id=kpi.id,
-            user_id=user_id,
-            period_start=period_start,
-            period_end=period_end,
-            value=res.value,
-            variable_values=res.variable_values,
-            computed_at=now,
-        )
-        snapshot.kpi_definition = kpi
-        session.add(snapshot)
-        snapshots.append(snapshot)
+        existing = existing_by_kpi.get(kpi.id)
+        if existing is not None:
+            existing.value = res.value
+            existing.variable_values = res.variable_values
+            existing.computed_at = now
+            existing.kpi_definition = kpi
+            snapshots.append(existing)
+        else:
+            snapshot = KPISnapshot(
+                kpi_id=kpi.id,
+                user_id=user_id,
+                period_start=period_start,
+                period_end=period_end,
+                value=res.value,
+                variable_values=res.variable_values,
+                computed_at=now,
+            )
+            snapshot.kpi_definition = kpi
+            session.add(snapshot)
+            snapshots.append(snapshot)
 
     await session.flush()
     return snapshots

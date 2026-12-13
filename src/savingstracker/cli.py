@@ -20,6 +20,7 @@ from savingstracker import logs
 # package -> mount name under `savingstracker` (None = merge into top level)
 PLUGINS: dict[str, str | None] = {
     "sync": "sync",
+    "manage": None,
 }
 
 # Optional plugins that need extra dependencies beyond core (`db`, `sync`).

@@ -141,27 +141,73 @@ async def test_plain_single_schema_role_migrates_and_queries_via_pgoptions(monke
                 assert in_public == []
 
             # 2. SQLAlchemy asyncpg writes into the exact same schema via PGOPTIONS
+            from sqlalchemy import select
+
+            from savingstracker.classification.models import Category
+            from savingstracker.kpis.service import evaluate_and_save_kpis_for_user
+
             async with open_cli_session(plain_url) as session:
                 user = User(name="Tilee Household")
                 session.add(user)
                 await session.flush()
                 await seed_default_categories(session)
+
+                internal_cat = (
+                    await session.execute(
+                        select(Category).where(Category.name == "Internal Transfer")
+                    )
+                ).scalars().first()
+                assert internal_cat is not None
+
                 acc = await create_account(
                     session,
                     user_id=user.id,
                     name="DKB Giro",
                     iban="DE89370400440532013000",
                     initial_balance=1000.0,
+                    include_in_household=True,
                 )
+                await create_account(
+                    session,
+                    user_id=user.id,
+                    name="Personal Salary Account",
+                    iban="DE02120300000000202051",
+                    initial_balance=500.0,
+                    include_in_household=False,
+                )
+                # Direct salary
                 await add_transaction(
                     session,
                     user_id=user.id,
                     account_id=acc.id,
                     tx_date=date(2026, 3, 1),
-                    amount=Decimal("4000.00"),
+                    amount=Decimal("3000.00"),
                     description="Gehalt March",
                     counterparty="ACME GmbH",
                 )
+                # Personal -> household transfer (Internal Transfer, amount > 0) MUST count as income
+                await add_transaction(
+                    session,
+                    user_id=user.id,
+                    account_id=acc.id,
+                    tx_date=date(2026, 3, 2),
+                    amount=Decimal("1000.00"),
+                    description="Haushaltsgeld von DE02120300000000202051",
+                    counterparty="Partner",
+                    category_id=internal_cat.id,
+                )
+                # Household -> personal outgoing transfer MUST NOT count as expense
+                await add_transaction(
+                    session,
+                    user_id=user.id,
+                    account_id=acc.id,
+                    tx_date=date(2026, 3, 3),
+                    amount=Decimal("-200.00"),
+                    description="Rueckueberweisung an DE02120300000000202051",
+                    counterparty="Partner",
+                    category_id=internal_cat.id,
+                )
+                # Rent expense
                 await add_transaction(
                     session,
                     user_id=user.id,
@@ -172,19 +218,39 @@ async def test_plain_single_schema_role_migrates_and_queries_via_pgoptions(monke
                     counterparty="Landlord",
                 )
 
-            # 3. Verify stable dashboard views in target schema
+                # Evaluate KPIs twice for the same month to verify in-place upsert
+                snaps1 = await evaluate_and_save_kpis_for_user(
+                    session, user.id, date(2026, 3, 1), date(2026, 3, 31)
+                )
+                snaps2 = await evaluate_and_save_kpis_for_user(
+                    session, user.id, date(2026, 3, 1), date(2026, 3, 31)
+                )
+                assert len(snaps1) == len(snaps2) > 0
+
+            # 3. Verify all 5 stable dashboard views in target schema
             with db.connect_ro(plain_url) as ro:
-                bal = ro.execute("SELECT * FROM account_balances").fetchone()
+                bal = ro.execute(
+                    "SELECT * FROM account_balances WHERE include_in_household"
+                ).fetchone()
                 assert bal is not None
-                assert Decimal(str(bal["balance"])) == Decimal("3800.00")
-                assert bal["transaction_count"] == 2
+                assert Decimal(str(bal["balance"])) == Decimal("3600.00")
+                assert bal["transaction_count"] == 4
 
                 enriched = ro.execute(
-                    "SELECT category_name, amount FROM transactions_enriched ORDER BY transaction_date"
+                    """
+                    SELECT category_name, display_category_name, counts_in_cashflow, amount
+                    FROM transactions_enriched
+                    ORDER BY transaction_date
+                    """
                 ).fetchall()
-                assert len(enriched) == 2
-                assert enriched[0]["category_name"] == "Salary"
-                assert enriched[1]["category_name"] == "Rent & Housing"
+                assert len(enriched) == 4
+                assert enriched[0]["display_category_name"] == "Salary"
+                assert enriched[0]["counts_in_cashflow"] is True
+                assert enriched[1]["display_category_name"] == "From personal accounts"
+                assert enriched[1]["counts_in_cashflow"] is True
+                assert enriched[2]["counts_in_cashflow"] is False
+                assert enriched[3]["display_category_name"] == "Rent & Housing"
+                assert enriched[3]["counts_in_cashflow"] is True
 
                 cf = ro.execute("SELECT * FROM monthly_cashflow").fetchone()
                 assert cf is not None
@@ -192,6 +258,21 @@ async def test_plain_single_schema_role_migrates_and_queries_via_pgoptions(monke
                 assert Decimal(str(cf["total_expense"])) == Decimal("1200.00")
                 assert Decimal(str(cf["net_cashflow"])) == Decimal("2800.00")
                 assert Decimal(str(cf["savings_rate_pct"])) == Decimal("70.00")
+
+                cats = ro.execute(
+                    "SELECT flow, category_name, total_amount, share_pct FROM monthly_category_totals"
+                ).fetchall()
+                income_cats = {r["category_name"]: r for r in cats if r["flow"] == "income"}
+                assert Decimal(str(income_cats["Salary"]["share_pct"])) == Decimal("75.00")
+                assert Decimal(str(income_cats["From personal accounts"]["share_pct"])) == Decimal("25.00")
+
+                kpis = ro.execute("SELECT name, value FROM kpi_latest").fetchall()
+                kpi_map = {r["name"]: Decimal(str(r["value"])) for r in kpis}
+                assert "Savings Rate" in kpi_map
+                assert kpi_map["Savings Rate"] == Decimal("70.0000")
+                # Confirm upsert prevented duplicate snapshots
+                snap_count = ro.execute("SELECT COUNT(*) AS n FROM kpi_snapshots").fetchone()["n"]
+                assert snap_count == len(kpis)
         finally:
             get_settings.cache_clear()
     finally:

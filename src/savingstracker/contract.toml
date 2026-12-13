@@ -6,7 +6,7 @@ schema_version = 1
 
 [package]
 name = "savingstracker"
-extra = "core" # default install (`pip install savingstracker`) covers `db` and `sync` (wheels only)
+extra = "core" # default install (`pip install savingstracker`) covers `db`, `sync`, `tx`, `account`, and `kpi` (wheels only)
 
 [network]
 # Exact HTTPS FinTS/HBCI endpoints reached by `savingstracker sync` (via python-fints / requests).
@@ -68,9 +68,11 @@ status = ["savingstracker", "db", "status", "--json"]
 
 # Stable read surface for dashboards (all timestamps UTC; monetary amounts in account currency).
 views = [
-    "account_balances",      # active accounts with live balance = initial_balance + SUM(transactions.amount)
-    "transactions_enriched", # transactions joined with account and category metadata
-    "monthly_cashflow",      # monthly household total_income, total_expense, net_cashflow, savings_rate_pct
+    "account_balances",        # active accounts with live balance = initial_balance + SUM(transactions.amount)
+    "transactions_enriched",   # transactions joined with account, category, counts_in_cashflow, display_category_name
+    "monthly_cashflow",        # monthly household total_income, total_expense, net_cashflow, savings_rate_pct
+    "monthly_category_totals", # monthly household income/expense breakdown per category with share_pct
+    "kpi_latest",              # latest evaluated KPI snapshot per active KPI definition (built-in + custom)
 ]
 tables = [
     "accounts",             # bank accounts (id, name, iban, currency, initial_balance, include_in_household, is_depot, is_active)
@@ -125,6 +127,8 @@ transactions_enriched = [
     "is_manually_classified",
     "exclude_from_totals",
     "created_at",
+    "counts_in_cashflow",
+    "display_category_name",
 ]
 monthly_cashflow = [
     "user_id",
@@ -135,11 +139,36 @@ monthly_cashflow = [
     "savings_rate_pct",
     "transaction_count",
 ]
+monthly_category_totals = [
+    "user_id",
+    "month",
+    "flow",
+    "category_name",
+    "category_icon",
+    "total_amount",
+    "share_pct",
+    "transaction_count",
+]
+kpi_latest = [
+    "kpi_id",
+    "user_id",
+    "name",
+    "description",
+    "formula",
+    "unit",
+    "period",
+    "period_start",
+    "period_end",
+    "value",
+    "computed_at",
+]
 
 [database.private_columns]
 account_balances = ["iban"]
 transactions_enriched = ["account_iban", "description", "counterparty", "reference"]
 monthly_cashflow = []
+monthly_category_totals = []
+kpi_latest = []
 
 [commands]
 # Two-step non-interactive login:
@@ -153,8 +182,9 @@ login_code_pattern = "^([0-9]{4,12}|OK|ok)$"
 
 # Incremental refresh pass (~5-20 s steady state). `--budget-s 25` checks remaining time between
 # accounts (keeping a 10 s reserve for an in-flight FinTS call) so a Tilee 60 s refresh window
-# finishes deterministically. Exits 3 (`mfa_required`) and pauses the FinTS dialog if the bank
-# requires decoupled app approval or a TAN, or 5 (`busy`) if another sync holds the lock.
+# finishes deterministically. Evaluates current-month KPI snapshots at the end of each pass.
+# Exits 3 (`mfa_required`) and pauses the FinTS dialog if the bank requires decoupled app approval
+# or a TAN, or 5 (`busy`) if another sync holds the lock.
 sync_once = ["savingstracker", "sync", "once", "--budget-s", "25", "--json"]
 sync_once_budget_s = 25
 
@@ -168,6 +198,21 @@ backfill_progress = "ndjson"
 
 # Read-only status report from Postgres and token directory (makes no bank network calls).
 status = ["savingstracker", "sync", "status", "--json"]
+
+[commands.actions]
+# Local database-only domain actions (no bank network calls; preserve rule learning & KPI refresh).
+tx_categories = ["savingstracker", "tx", "categories", "--json"]
+tx_classify = ["savingstracker", "tx", "classify", "{tx_id}", "{category_name}", "--json"]
+tx_exclude = ["savingstracker", "tx", "exclude", "{tx_id}", "--json"]
+tx_include = ["savingstracker", "tx", "exclude", "{tx_id}", "--include", "--json"]
+tx_reclassify = ["savingstracker", "tx", "reclassify", "--json"]
+account_list = ["savingstracker", "account", "list", "--json"]
+account_set = ["savingstracker", "account", "set", "{account}", "--json"]
+account_add_depot = ["savingstracker", "account", "add-depot", "--iban", "{iban}", "--name", "{name}", "--json"]
+kpi_list = ["savingstracker", "kpi", "list", "--json"]
+kpi_validate = ["savingstracker", "kpi", "validate", "{formula}", "--json"]
+kpi_add = ["savingstracker", "kpi", "add", "--name", "{name}", "--formula", "{formula}", "--unit", "{unit}", "--json"]
+kpi_eval = ["savingstracker", "kpi", "eval", "--json"]
 
 [commands.exit_codes]
 ok = 0

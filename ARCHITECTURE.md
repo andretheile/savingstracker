@@ -10,13 +10,14 @@ A household is one `users` row. Google accounts attach via `auth_identities`. Pa
 
 ```
 src/savingstracker/
-├── cli.py            # `savingstracker` CLI (`db migrate/status`, `sync login/once/backfill/status`)
+├── cli.py            # `savingstracker` CLI (`db`, `sync`, `tx`, `account`, `kpi`)
 ├── contract.toml     # Tilee runtime contract (shipped inside wheel)
 ├── db.py             # psycopg helpers preserving PGOPTIONS / search_path
 ├── logs.py           # Secret-redacting logging for CLI & sync
+├── manage/           # Stateful domain CLI (`tx`, `account`, `kpi`) with rule learning & KPI refresh
 ├── migrate.py        # Packaged plain-SQL migration runner
-├── migrations/       # Versioned SQL migrations + dashboard views (account_balances, transactions_enriched, monthly_cashflow)
-├── sync/             # Headless FinTS sync, 0600 state/pending-TAN files, backfill, status
+├── migrations/       # Versioned SQL migrations + views (account_balances, transactions_enriched, monthly_cashflow, monthly_category_totals, kpi_latest)
+├── sync/             # Headless FinTS sync, 0600 token/pending-TAN files, backfill, status
 ├── core/             # Async SQLAlchemy engine (PGOPTIONS-aware), sessions, Fernet, optional Redis
 ├── auth/             # Google OAuth, session, invites, admin household wipe
 ├── users/            # Household row, Telegram link, per-household secrets

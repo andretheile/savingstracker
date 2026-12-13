@@ -93,6 +93,20 @@ NO_FINTS_BANKS: dict[str, str] = {
 KNOWN_FINTS_URLS: dict[str, str] = {blz: bank.fints_url for blz, bank in KNOWN_BANKS.items()}
 
 
+# URLs earlier versions shipped that the banks don't serve; stored connections are rewritten.
+LEGACY_FINTS_URLS: dict[str, str] = {
+    "https://hbci.postbank.de/hbci": "https://hbci.postbank.de/banking/hbci.do",
+    "https://hbci-01.hypovereinsbank.de/hbci": "https://hbci-01.hypovereinsbank.de/bank/hbci",
+    "https://fints.deutsche-bank.de/fints": "https://fints.deutsche-bank.de/",
+}
+
+
+def upgrade_legacy_url(url: str | None) -> str:
+    """Map a FinTS URL from an older release to the bank's current one."""
+    raw = (url or "").strip()
+    return LEGACY_FINTS_URLS.get(raw.rstrip("/"), LEGACY_FINTS_URLS.get(raw, raw))
+
+
 class UnknownBankError(ValueError):
     """No FinTS URL is known for this BLZ and none was configured."""
 
@@ -111,7 +125,7 @@ def bank_name_for(blz: str | None) -> str:
 
 def resolve_fints_url(blz: str | None, configured_url: str | None = None) -> str:
     """Return the configured FinTS URL, else the registry URL; raise if neither exists."""
-    url = (configured_url or "").strip()
+    url = upgrade_legacy_url(configured_url)
     if url:
         if urlsplit(url).scheme != "https":
             raise UnknownBankError(f"FinTS URL must use https:// (got {url!r})")

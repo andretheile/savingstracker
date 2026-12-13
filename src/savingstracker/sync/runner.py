@@ -41,6 +41,7 @@ from savingstracker.classification.service import (
 )
 from savingstracker.config import ConfigError, get_settings
 from savingstracker.core.database import import_all_models, open_cli_session
+from savingstracker.insights.service import set_securities_value, snapshot_user_accounts
 from savingstracker.kpis.service import (
     ensure_builtin_kpis_seeded,
     evaluate_and_save_kpis_for_user,
@@ -472,8 +473,10 @@ async def _persist_imported_data(
                 )
                 tx_sum = (await session.execute(tx_sum_stmt)).scalar() or 0
                 acc.initial_balance = b_acc.balance - Decimal(str(tx_sum))
+            await set_securities_value(session, acc, b_acc.securities_value)
 
         await apply_default_household_selection(session)
+        await snapshot_user_accounts(session, user.id)
         summary.classified = await reclassify_user_transactions(session, user.id)
         period_start, period_end = month_bounds()
         snapshots = await evaluate_and_save_kpis_for_user(

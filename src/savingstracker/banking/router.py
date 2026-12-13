@@ -20,12 +20,21 @@ from savingstracker.accounts.service import (
 )
 from savingstracker.auth.dependencies import CurrentUser
 from savingstracker.banking.adapters.fints_adapter import FinTSAdapter
+from savingstracker.banking.banks import KNOWN_BANKS, NO_FINTS_BANKS, bank_name_for
 from savingstracker.banking.models import BankConnection
 from savingstracker.banking.service import (
     confirm_household_sync,
     import_since_date,
+    import_traderepublic,
     start_household_sync,
     upsert_bank_connection,
+)
+from savingstracker.banking.traderepublic_web import (
+    TR_ADAPTER,
+    TR_BLZ,
+    TR_ROLES,
+    TRState,
+    TRWebSession,
 )
 from savingstracker.classification.service import (
     IBAN_RE,
@@ -33,6 +42,7 @@ from savingstracker.classification.service import (
     reclassify_user_transactions,
 )
 from savingstracker.core.dependencies import get_db
+from savingstracker.insights.service import snapshot_user_accounts
 from savingstracker.transactions.models import Transaction
 from savingstracker.transactions.service import add_transaction
 
@@ -46,11 +56,16 @@ _active_sessions: dict[str, dict[str, Any]] = {}
 # ── Request / Response schemas ───────────────────────────
 
 class BankConnectRequest(BaseModel):
-    bank_blz: str
+    bank_blz: str = ""
     login_name: str
     pin: str
-    bank_name: str = "DKB"
+    bank_name: str = ""
     fints_url: str = ""
+    # "fints" (default) or "traderepublic" (login_name = phone number, pin = app PIN)
+    bank_type: str = "fints"
+    # Trade Republic only: IBAN of the TR account (links transfers) and how it counts.
+    iban: str = ""
+    role: str = "depot"
 
 
 class TanSubmitRequest(BaseModel):
@@ -62,6 +77,7 @@ class BankConnectionResponse(BaseModel):
     id: str
     bank_blz: str
     bank_name: str
+    adapter_type: str = "fints"
     sync_status: str
     is_active: bool
     last_synced_at: str | None = None
@@ -89,6 +105,8 @@ class AccountSyncResponse(BaseModel):
     current_balance: float
     include_in_household: bool = True
     is_depot: bool = False
+    securities_value: float | None = None
+    securities_value_at: str | None = None
 
 
 class DepotRegisterRequest(BaseModel):
@@ -113,6 +131,10 @@ async def api_connect_bank(
     db: AsyncSession = Depends(get_db),
 ):
     """Step 1: Connect to bank via FinTS. Returns session_id if TAN required."""
+    if data.bank_type == TR_ADAPTER:
+        return await _connect_traderepublic(data, user, db)
+    if not data.bank_name.strip():
+        data.bank_name = bank_name_for(data.bank_blz)
     adapter = FinTSAdapter()
 
     # Attempt FinTS connection
@@ -188,6 +210,8 @@ async def api_submit_tan(
             success=False,
             error="Session expired or invalid. Please reconnect.",
         )
+    if session.get("kind") == TR_ADAPTER:
+        return await _finish_traderepublic(data, session, db)
 
     adapter: FinTSAdapter = session["adapter"]
     tan_result = await adapter.handle_tan(
@@ -243,8 +267,46 @@ async def api_list_bank_accounts(
             current_balance=float(bal),
             include_in_household=bool(acc.include_in_household),
             is_depot=bool(acc.is_depot),
+            securities_value=float(acc.securities_value) if acc.securities_value is not None else None,
+            securities_value_at=acc.securities_value_at.isoformat() if acc.securities_value_at else None,
         ))
     return response
+
+
+@router.get("/banks")
+async def api_list_banks() -> list[dict[str, Any]]:
+    """Banks the connect dialog offers: built-in FinTS servers plus Trade Republic."""
+    seen: dict[str, dict[str, Any]] = {}
+    for blz, bank in KNOWN_BANKS.items():
+        seen.setdefault(bank.name, {"name": bank.name, "blz": blz, "type": "fints"})
+    banks = sorted(seen.values(), key=lambda b: b["name"].lower())
+    banks.append({"name": "Trade Republic", "blz": "", "type": TR_ADAPTER})
+    banks.extend(
+        {"name": name, "blz": blz, "type": "none"} for blz, name in NO_FINTS_BANKS.items()
+    )
+    return banks
+
+
+@router.delete("/connections/{connection_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def api_remove_connection(
+    connection_id: uuid.UUID,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Unlink a bank: forget its login, PIN and session. Accounts and bookings stay."""
+    conn = (
+        await db.execute(
+            select(BankConnection).where(
+                BankConnection.id == connection_id, BankConnection.user_id == user.id
+            )
+        )
+    ).scalar_one_or_none()
+    if conn is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Connection not found")
+    conn.is_active = False
+    conn.pin_encrypted = None
+    conn.session_state_encrypted = None
+    await db.flush()
 
 
 @router.post("/depot", response_model=AccountSyncResponse, status_code=status.HTTP_201_CREATED)
@@ -295,7 +357,7 @@ async def api_start_household_sync(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ):
-    """Refresh linked banks using the stored PIN. May require DKB app approval."""
+    """Refresh linked banks using the stored PIN. May require banking-app approval."""
     result = await start_household_sync(db, user.id)
     return HouseholdSyncResponse(**result)
 
@@ -328,6 +390,7 @@ async def api_list_connections(
             id=str(c.id),
             bank_blz=c.bank_blz,
             bank_name=c.bank_name,
+            adapter_type=c.adapter_type or "fints",
             sync_status=c.sync_status,
             is_active=c.is_active,
             last_synced_at=str(c.last_synced_at) if c.last_synced_at else None,
@@ -338,6 +401,98 @@ async def api_list_connections(
 
 
 # ── Internal helpers ─────────────────────────────────────
+
+async def _connect_traderepublic(
+    data: BankConnectRequest, user: Any, db: AsyncSession
+) -> ConnectResultResponse:
+    """Start a Trade Republic web login: the app shows a push (or asks for a 2FA code)."""
+    phone = "".join(ch for ch in data.login_name if ch.isdigit() or ch == "+")
+    pin = data.pin.strip()
+    if not phone or not pin:
+        return ConnectResultResponse(success=False, error="Enter your phone number and app PIN.")
+    role = data.role if data.role in TR_ROLES else "depot"
+    iban = normalize_iban(data.iban) if data.iban.strip() else ""
+    if iban and not IBAN_RE.fullmatch(iban):
+        return ConnectResultResponse(success=False, error="Enter a German IBAN (DE followed by 20 digits).")
+    try:
+        web = TRWebSession(phone, pin, TRState(account_iban=iban, role=role))
+    except Exception as exc:  # noqa: BLE001 - e.g. the optional extra is not installed
+        return ConnectResultResponse(success=False, error=str(exc))
+    try:
+        pending = await web.start_login()
+    except Exception as exc:  # noqa: BLE001 - wrong PIN, rate limits, API changes
+        web.close()
+        return ConnectResultResponse(success=False, error=f"Trade Republic login failed: {exc}")
+
+    bank_name = data.bank_name.strip() or "Trade Republic"
+    conn = await upsert_bank_connection(
+        db,
+        user_id=user.id,
+        bank_blz=TR_BLZ,
+        bank_name=bank_name,
+        fints_url="",
+        login_name=phone,
+        pin=pin,
+        adapter_type=TR_ADAPTER,
+    )
+    conn.sync_status = "syncing"
+    conn.last_error = None
+    await db.flush()
+
+    session_id = str(uuid.uuid4())
+    _active_sessions[session_id] = {
+        "kind": TR_ADAPTER,
+        "web": web,
+        "pending": pending,
+        "connection_id": conn.id,
+        "user_id": user.id,
+    }
+    needs_code = bool(pending.get("needs_authenticator"))
+    return ConnectResultResponse(
+        success=True,
+        session_id=session_id,
+        requires_tan=True,
+        tan_type="authenticator" if needs_code else "decoupled",
+        tan_challenge=(
+            "Enter the 6-digit code from your authenticator app."
+            if needs_code
+            else "Confirm the login in the Trade Republic app, then continue."
+        ),
+    )
+
+
+async def _finish_traderepublic(
+    data: TanSubmitRequest, session: dict[str, Any], db: AsyncSession
+) -> ConnectResultResponse:
+    web: TRWebSession = session["web"]
+    conn = await db.get(BankConnection, session["connection_id"])
+    if conn is None:
+        web.close()
+        _active_sessions.pop(data.session_id, None)
+        return ConnectResultResponse(success=False, error="Session expired or invalid. Please reconnect.")
+    code = (data.tan or "").strip() or None
+    try:
+        await web.complete_login(session["pending"], code)
+    except Exception as exc:  # noqa: BLE001 - not approved yet / wrong code: keep the session
+        return ConnectResultResponse(
+            success=False,
+            session_id=data.session_id,
+            error=f"Trade Republic did not confirm the login yet: {exc}",
+        )
+    try:
+        summary = await import_traderepublic(db, conn, web)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Trade Republic import failed: %s", exc, exc_info=True)
+        conn.sync_status = "error"
+        conn.last_error = str(exc)
+        conn.session_state_encrypted = web.state.encrypt()
+        await db.flush()
+        return ConnectResultResponse(success=False, error=f"Signed in, but the import failed: {exc}")
+    finally:
+        web.close()
+        _active_sessions.pop(data.session_id, None)
+    return ConnectResultResponse(success=True, session_id=data.session_id, accounts_found=summary["accounts"])
+
 
 async def _fetch_and_store_accounts(
     db: AsyncSession,
@@ -438,6 +593,7 @@ async def _fetch_and_store_accounts(
 
         classified = await reclassify_user_transactions(db, user.id)
         logger.info("Auto-classified %d transactions after bank import", classified)
+        await snapshot_user_accounts(db, user.id)
         return count
 
     except Exception as e:

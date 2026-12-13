@@ -22,6 +22,8 @@ class BankAccountInfo:
     display_name: str | None = None
     is_depot: bool = False
     include_in_household: bool | None = None
+    # Market value of securities held (depots); None = unknown / not fetched.
+    securities_value: Decimal | None = None
 
 
 @dataclass

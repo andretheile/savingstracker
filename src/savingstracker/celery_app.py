@@ -35,6 +35,10 @@ celery_app.conf.beat_schedule = {
         "task": "savingstracker.scheduler.tasks.generate_all_monthly_reports",
         "schedule": crontab(day_of_month="1", hour="8", minute="0"),
     },
+    "daily-insight-alerts": {
+        "task": "savingstracker.scheduler.tasks.send_insight_alerts",
+        "schedule": crontab(hour="7", minute="30"),
+    },
     "daily-sync-reminder": {
         "task": "savingstracker.scheduler.tasks.check_stale_connections",
         "schedule": crontab(hour="6", minute="0"),

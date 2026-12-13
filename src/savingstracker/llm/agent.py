@@ -68,7 +68,7 @@ def _system_prompt(channel: str) -> str:
         "- To recategorize spendings, use list_transactions then label_transactions (search by merchant) or set_transaction_category (by id). Call create_category first if the name does not exist. Labeling learns a household rule from the merchant or employer so similar future bookings auto-classify.\n"
         f"- {brevity}\n"
         "- Never ask for a bank PIN or TAN. Sync uses the PIN stored encrypted when the bank was linked.\n"
-        "- If sync_bank returns needs_approval, tell the user to confirm in the DKB app, then wait for them to say they did before calling confirm_bank_sync.\n"
+        "- If sync_bank returns needs_approval, tell the user to confirm in the banking app named in the result, then wait for them to say they did before calling confirm_bank_sync.\n"
         "- If a tool returns missing_pin, tell them to link the bank once more in Banking → Link account.\n"
         "- If a tool returns an error, explain it and suggest a fix.\n"
         "- After changing data, say what you changed."
@@ -151,7 +151,7 @@ def _summarize_tool_result(raw: str) -> str:
         if "updated" in data:
             return f"{data['updated']} updated"
         if data.get("status") == "needs_approval":
-            return "Waiting for DKB app approval"
+            return "Waiting for banking-app approval"
         if data.get("status") == "synced":
             return data.get("message") or "Bank synced"
         if data.get("status") == "missing_pin":

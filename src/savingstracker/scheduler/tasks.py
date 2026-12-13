@@ -121,3 +121,33 @@ def check_stale_connections():
             await session.flush()
 
     asyncio.run(_run())
+
+
+@celery_app.task
+def send_insight_alerts():
+    """Daily: Telegram alerts for budgets at 80% / 100% and new or pricier subscriptions."""
+
+    async def _run() -> int:
+        from savingstracker.insights.service import collect_new_alerts
+        from savingstracker.users.credentials import telegram_token_for_user
+
+        sent = 0
+        async with get_standalone_session() as session:
+            for user in await list_active_users(session):
+                alerts = await collect_new_alerts(session, user.id)
+                if not alerts or not user.telegram_id:
+                    continue
+                token = telegram_token_for_user(user)
+                if not token:
+                    continue
+                text = "\n".join(a.message for a in alerts)
+                try:
+                    await Bot(token=token).send_message(chat_id=user.telegram_id, text=text)
+                    sent += len(alerts)
+                except Exception as e:  # noqa: BLE001 - one household must not stop the rest
+                    logger.error("Failed to send alerts to Telegram user %s: %s", user.telegram_id, e)
+            await session.commit()
+        logger.info("Sent %d insight alerts", sent)
+        return sent
+
+    return asyncio.run(_run())

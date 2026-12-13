@@ -46,6 +46,7 @@ LOGIN_PENDING_FILENAME = "tr_login_pending.json"
 LOGIN_PENDING_FALLBACK_TTL_S = 300
 TIMELINE_PAGE_TIMEOUT_S = 15.0
 TIMELINE_MAX_PAGES = 200
+PORTFOLIO_TIMEOUT_S = 45.0
 
 # Timeline events that move money between the TR cash account and its securities depot
 # (pytr's TRADE_INVOICE / SAVEBACK / PRIVATE_MARKETS_ORDER groups). They are tagged
@@ -208,6 +209,7 @@ class TradeRepublicClient:
         st.ensure_state_dir(config.state_dir)
         logs.register_secret(config.phone, config.pin)
         self._cookies = cookies_path(config.state_dir)
+        self.securities_value: Decimal | None = None
         self._api = TradeRepublicApi(
             phone_no=config.phone,
             pin=config.pin,
@@ -301,10 +303,59 @@ class TradeRepublicClient:
                     break
             else:
                 finished = False
+            if deadline is None or time.monotonic() < deadline:
+                try:
+                    self.securities_value = await asyncio.wait_for(
+                        self._portfolio_value(), timeout=PORTFOLIO_TIMEOUT_S
+                    )
+                except Exception as exc:  # noqa: BLE001 - value is optional, sync goes on
+                    logger.warning("Trade Republic portfolio value unavailable: %s", exc)
         finally:
             with contextlib.suppress(Exception):
                 await api.close()
         return list(cash or []), items, finished
+
+
+    async def _portfolio_value(self) -> Decimal | None:
+        """Market value of all positions: last price x size (read-only subscriptions)."""
+        from pytr.tickers import fetch_instrument_details, fetch_tickers
+
+        api = self._api
+        resp = await api._receive_one(api.compact_portfolio(), timeout=TIMELINE_PAGE_TIMEOUT_S)
+        positions = portfolio_positions(resp)
+        if not positions:
+            return Decimal("0")
+        await fetch_instrument_details(api, positions)
+        await fetch_tickers(api, positions, timeout=TIMELINE_PAGE_TIMEOUT_S)
+        return portfolio_value(positions)
+
+
+def portfolio_positions(resp: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Flatten compactPortfolioByType categories into positions with `instrumentId`."""
+    positions: list[dict[str, Any]] = []
+    for cat in (resp or {}).get("categories") or []:
+        for pos in cat.get("positions") or []:
+            pos = dict(pos)
+            if "isin" in pos and "instrumentId" not in pos:
+                pos["instrumentId"] = pos["isin"]
+            if pos.get("instrumentId"):
+                positions.append(pos)
+    return positions
+
+
+def portfolio_value(positions: list[Mapping[str, Any]]) -> Decimal:
+    """Sum of price x size; a position without a live price counts at its average buy-in."""
+    total = Decimal("0")
+    for pos in positions:
+        try:
+            size = Decimal(str(pos.get("netSize") or 0))
+            price_raw = pos.get("price")
+            if price_raw is None:
+                price_raw = pos.get("averageBuyIn") or 0
+            total += size * Decimal(str(price_raw))
+        except ArithmeticError:
+            continue
+    return total.quantize(Decimal("0.01"))
 
 
 # ── Mapping Trade Republic events to bookings ──────────────────────────────
@@ -468,6 +519,7 @@ def _sync_with_client(
         display_name=config.bank_name,
         is_depot=is_depot,
         include_in_household=household,
+        securities_value=getattr(client, "securities_value", None),
     )
     if on_progress is not None:
         on_progress(1.0, "account 1/1")

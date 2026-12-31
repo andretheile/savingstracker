@@ -10,13 +10,15 @@ RUN npm run build
 # ── Python deps & package ──────────────────────────────────
 FROM python:3.12-slim AS builder
 
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /usr/local/bin/uv
 WORKDIR /app
-RUN pip install --no-cache-dir uv
-COPY pyproject.toml README.md LICENSE ./
-COPY src/ ./src/
+ENV UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 
-RUN uv venv /app/.venv && \
-    uv pip install --python /app/.venv/bin/python ".[all,traderepublic]"
+# The versions in uv.lock, which the tests ran with. A change in src/ does not install them again.
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --locked --no-editable --extra all --extra traderepublic --no-install-project
+COPY src/ ./src/
+RUN uv sync --locked --no-editable --extra all --extra traderepublic
 
 # ── Runtime ────────────────────────────────────────────────
 FROM python:3.12-slim AS runtime

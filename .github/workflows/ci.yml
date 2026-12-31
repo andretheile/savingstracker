@@ -141,7 +141,7 @@ jobs:
         run: |
           pip install -e ".[e2e]"
           npm ci --prefix frontend
-          playwright install --with-deps chromium
+          playwright install --only-shell chromium
 
       - name: Use SavingsTracker in a Browser
         run: pytest e2e/ --tracing retain-on-failure

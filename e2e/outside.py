@@ -114,6 +114,7 @@ class Booking:
     amount: str
     who: str
     purpose: str
+    iban: str = ""  # of the other account
 
 
 @dataclass
@@ -140,8 +141,6 @@ class Bank:
             current, savings = f"{number}1111", f"{number}2222"
             today = date.today()
             last_month = today.replace(day=1) - timedelta(days=1)
-            # DKB puts the number of the other account right in front of the name.
-            to_savings, to_current = f"{savings}Test Person", f"{current}Test Person"
             self._customers[login] = Customer(
                 current,
                 savings,
@@ -153,9 +152,9 @@ class Bank:
                         Booking(today, "-1100.00", "Hausverwaltung Muster", "Miete Wohnung 4"),
                         Booking(today, "-84.30", "REWE Markt", "Einkauf"),
                         Booking(today, "-23.50", "Kiosk am Park", "Danke"),
-                        Booking(today, "-300.00", to_savings, "Sparen"),
+                        Booking(today, "-300.00", "Test Person", "Sparen", savings),
                     ],
-                    savings: [Booking(today, "300.00", to_current, "Sparen")],
+                    savings: [Booking(today, "300.00", "Test Person", "Sparen", current)],
                 },
             )
         return self._customers[login]
@@ -277,12 +276,13 @@ def _statement(iban: str, bookings: list[Booking]) -> bytes:
         amount = Decimal(booking.amount)
         incoming = amount > 0
         party = "Dbtr" if incoming else "Cdtr"
+        account = f"<{party}Acct><Id><IBAN>{booking.iban}</IBAN></Id></{party}Acct>" if booking.iban else ""
         return (
             f'<Ntry><Amt Ccy="EUR">{abs(amount)}</Amt>'
             f"<CdtDbtInd>{'CRDT' if incoming else 'DBIT'}</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts>"
             f"<BookgDt><Dt>{booking.day}</Dt></BookgDt><ValDt><Dt>{booking.day}</Dt></ValDt>"
             f"<AcctSvcrRef>{number:06d}</AcctSvcrRef><NtryDtls><TxDtls><RltdPties>"
-            f"<{party}><Pty><Nm>{html.escape(booking.who)}</Nm></Pty></{party}></RltdPties>"
+            f"<{party}><Pty><Nm>{html.escape(booking.who)}</Nm></Pty></{party}>{account}</RltdPties>"
             f"<RmtInf><Ustrd>{html.escape(booking.purpose)}</Ustrd></RmtInf></TxDtls></NtryDtls></Ntry>"
         )
 

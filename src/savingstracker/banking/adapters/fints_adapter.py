@@ -215,6 +215,7 @@ class FinTSAdapter(BankAdapter):
         applicant = field("applicant_name", "counterparty", "recipient_name", default="") or ""
         reference = field("bank_reference", "reference", default="") or ""
         value_date = field("entry_date", "value_date")
+        other_iban = field("applicant_iban")
 
         if amount is None:
             return None
@@ -222,6 +223,11 @@ class FinTSAdapter(BankAdapter):
 
         if hasattr(tx_date, "date") and not isinstance(tx_date, date):
             tx_date = tx_date.date()
+
+        # Transfers between own accounts are recognized by the other account's IBAN. MT940 has it in
+        # front of the name; CAMT has a field for it, which would be lost here.
+        if isinstance(other_iban, str) and other_iban not in f"{applicant} {purpose} {reference}":
+            reference = f"{reference} {other_iban}".strip()
 
         return RawTransaction(
             transaction_date=tx_date,
@@ -270,11 +276,11 @@ class FinTSAdapter(BankAdapter):
                 or ntry.findtext(".//AddtlNtryInf")
                 or ""
             )
+            # The other side of the booking; the holder of the account is named on theirs.
+            party = "Dbtr" if amt > 0 else "Cdtr"
             name = (
-                ntry.findtext(".//RltdPties/Dbtr/Pty/Nm")
-                or ntry.findtext(".//RltdPties/Cdtr/Pty/Nm")
-                or ntry.findtext(".//RltdPties/Dbtr/Nm")
-                or ntry.findtext(".//RltdPties/Cdtr/Nm")
+                ntry.findtext(f".//RltdPties/{party}/Pty/Nm")
+                or ntry.findtext(f".//RltdPties/{party}/Nm")
                 or ""
             )
             parsed.append(
@@ -284,6 +290,7 @@ class FinTSAdapter(BankAdapter):
                     "amount": amt,
                     "purpose": purpose,
                     "applicant_name": name,
+                    "applicant_iban": ntry.findtext(f".//RltdPties/{party}Acct/Id/IBAN"),
                     "bank_reference": ntry.findtext(".//AcctSvcrRef") or "",
                 }
             )

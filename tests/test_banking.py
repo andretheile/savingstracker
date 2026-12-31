@@ -332,3 +332,101 @@ async def test_stored_pin_and_household_sync_flow(async_session: AsyncSession):
     assert done["status"] == "synced"
     assert (await confirm_household_sync(async_session, user.id))["status"] == "idle"
     clear_pending_syncs()
+
+
+OTHER_IBAN = "DE02120300000000012222"
+
+
+def _camt(account: str, *, value_date: bool = True) -> bytes:
+    """One transfer of 300 € out, with the other account where the CAMT format has a place for it."""
+    day = date.today()
+    valued = f"<ValDt><Dt>{day}</Dt></ValDt>" if value_date else ""
+    return (
+        '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08"><BkToCstmrAcctRpt><Rpt>'
+        '<Acct><Id><IBAN>DE02120300000000011111</IBAN></Id><Ccy>EUR</Ccy></Acct><Ntry><Amt Ccy="EUR">300.00</Amt>'
+        f"<CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>{day}</Dt></BookgDt>{valued}"
+        "<AcctSvcrRef>R1</AcctSvcrRef><NtryDtls><TxDtls><RltdPties>"
+        "<Dbtr><Pty><Nm>Account Holder</Nm></Pty></Dbtr>"
+        "<DbtrAcct><Id><IBAN>DE02120300000000011111</IBAN></Id></DbtrAcct>"
+        f"<Cdtr><Pty><Nm>Test Person</Nm></Pty></Cdtr>{account}</RltdPties>"
+        "<RmtInf><Ustrd>Sparen</Ustrd></RmtInf></TxDtls></NtryDtls></Ntry></Rpt></BkToCstmrAcctRpt></Document>"
+    ).encode()
+
+
+@pytest.mark.parametrize("value_date", [True, False], ids=["library", "own parser"])
+def test_the_other_account_of_a_camt_booking_is_kept(value_date: bool):
+    account = f"<CdtrAcct><Id><IBAN>{OTHER_IBAN}</IBAN></Id></CdtrAcct>"
+    adapter = FinTSAdapter()
+    [record] = adapter._parse_camt_bytes(_camt(account, value_date=value_date))
+    parsed = adapter._parse_transaction(record, date.today())
+    assert parsed is not None
+    assert parsed.amount == Decimal("-300.00")
+    assert parsed.counterparty == "Test Person"
+    assert parsed.reference == f"R1 {OTHER_IBAN}"
+
+    [record] = adapter._parse_camt_bytes(_camt("", value_date=value_date))
+    parsed = adapter._parse_transaction(record, date.today())
+    assert parsed is not None
+    assert parsed.reference == "R1"
+
+
+def test_the_other_account_is_not_written_twice():
+    record = {
+        "amount": Decimal("-300.00"),
+        "applicant_name": f"{OTHER_IBAN}Test Person",
+        "applicant_iban": OTHER_IBAN,
+        "bank_reference": "R1",
+    }
+    parsed = FinTSAdapter()._parse_transaction(record, date.today())
+    assert parsed is not None
+    assert parsed.reference == "R1"
+
+
+@pytest.mark.asyncio
+async def test_a_sync_completes_bookings_that_were_stored_without_the_other_account(
+    async_session: AsyncSession,
+):
+    from savingstracker.accounts.service import create_account
+    from savingstracker.balance_sheets.service import generate_balance_sheet
+    from savingstracker.banking.adapters.base import BankAccountInfo, RawTransaction
+    from savingstracker.classification.service import seed_default_categories
+    from savingstracker.transactions.service import list_transactions
+
+    current, savings = "DE02120300000000011111", OTHER_IBAN
+    today = date.today()
+    user = await get_or_create_user_by_telegram_id(async_session, 555777, "Saver")
+    await seed_default_categories(async_session)
+    for name, iban in (("Current", current), ("Savings", savings)):
+        await create_account(async_session, user.id, name, iban=iban)
+    conn = await create_bank_connection(
+        async_session, user.id, "12030000", "DKB", "https://fints", "saver", pin="1234"
+    )
+
+    async def sync(*, with_other_account: bool) -> tuple[float, float]:
+        def booking(amount: str, other: str) -> RawTransaction:
+            return RawTransaction(
+                transaction_date=today,
+                value_date=today,
+                amount=Decimal(amount),
+                description="Sparen",
+                counterparty="Test Person",
+                reference=f"R1 {other}" if with_other_account else "R1",
+            )
+
+        bookings = {current: [booking("-300.00", savings)], savings: [booking("300.00", current)]}
+        adapter = AsyncMock()
+        adapter.connect.return_value = AuthResult(success=True, session_data={"client": MagicMock()})
+        adapter.fetch_accounts.return_value = [
+            BankAccountInfo(iban=iban, account_name=iban) for iban in bookings
+        ]
+        adapter.fetch_transactions.side_effect = lambda _session, iban, _since: bookings[iban]
+        with patch("savingstracker.banking.service.FinTSAdapter", return_value=adapter), \
+             patch("savingstracker.banking.service.rate_limit_check", return_value=True):
+            ok, message, _ = await sync_bank_connection(async_session, conn.id, "1234")
+        assert ok is True, message
+        sheet = await generate_balance_sheet(async_session, user.id, today, today)
+        return float(sheet.total_income), float(sheet.total_expense)
+
+    assert await sync(with_other_account=False) == (300.0, 300.0)
+    assert await sync(with_other_account=True) == (0.0, 0.0)
+    assert len(await list_transactions(async_session, user_id=user.id)) == 2

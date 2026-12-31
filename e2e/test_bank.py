@@ -61,8 +61,7 @@ def test_a_sync_brings_what_is_new_without_asking_for_the_pin(anna: Person) -> N
     page.get_by_role("button", name="Close").click()
 
     expect(anna.card("Expenses")).to_contain_text("€1.227,70")
-    anna.open("Overview")
-    expect(page.get_by_text("DKB (1111)").locator("..")).to_contain_text("€1.822,60")
+    expect(page.get_by_text("€1.822,60")).to_be_visible()
     anna.open("Transactions")
     expect(anna.booking("Buchladen")).to_have_count(1)
     expect(anna.booking("Kiosk am Park")).to_have_count(1)

@@ -26,7 +26,7 @@ interface BankAccount {
   is_depot?: boolean;
 }
 
-export const BankingHub: React.FC<BankingHubProps> = ({ onDataChanged, onSyncBank, isSyncing }) => {
+export const BankingHub: React.FC<BankingHubProps> = ({ accounts, onDataChanged, onSyncBank, isSyncing }) => {
   const [showModal, setShowModal] = useState(false);
   const [showDepotModal, setShowDepotModal] = useState(false);
   const [depotName, setDepotName] = useState('DKB Depot');
@@ -66,9 +66,10 @@ export const BankingHub: React.FC<BankingHubProps> = ({ onDataChanged, onSyncBan
     }
   }, []);
 
+  // The app loads `accounts` anew after each sync; the balances here have to follow.
   useEffect(() => {
     fetchAccounts();
-  }, [fetchAccounts]);
+  }, [accounts, fetchAccounts]);
 
   const handleConnectBank = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -57,7 +57,11 @@ async def add_transaction(
     existing = await session.execute(
         select(Transaction).where(Transaction.import_hash == imp_hash)
     )
-    if existing.scalar_one_or_none():
+    stored = existing.scalar_one_or_none()
+    if stored:
+        # A later import can know more about the same booking, such as the other account's IBAN.
+        if len(reference) > len(stored.reference) and reference.startswith(stored.reference):
+            stored.reference = reference
         raise ValueError("Duplicate transaction detected.")
 
     tx = Transaction(

@@ -256,7 +256,7 @@ pip install -e ".[dev]"
 pytest tests/ -q
 ```
 
-The tests in `e2e/` use SavingsTracker as a person does: they sign in, link a bank and work with the page in a browser. Google and the bank are stand-ins (`e2e/outside.py`), so no real account is involved. Each run starts the app with a database of its own and drops it afterwards.
+The tests in `e2e/` use SavingsTracker as a person does: they sign in, link a bank and work with the page in a browser. Google and the bank are stand-ins (`e2e/outside.py`), so no real account is involved. Each run starts the app with a database of its own and drops it afterwards. `e2e/databases/` holds what release 0.3.1 left behind, to show that an update keeps it.
 
 ```bash
 docker compose up -d db redis

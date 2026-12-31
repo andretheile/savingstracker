@@ -65,3 +65,34 @@ def test_a_sync_brings_what_is_new_without_asking_for_the_pin(anna: Person) -> N
     anna.open("Transactions")
     expect(anna.booking("Buchladen")).to_have_count(1)
     expect(anna.booking("Kiosk am Park")).to_have_count(1)
+
+
+def test_one_sync_covers_every_bank(anna: Person) -> None:
+    anna.link_bank()
+    anna.link_bank("ING")
+    page = anna.page
+    expect(anna.account("DKB (1111)")).to_be_visible()
+    expect(anna.account("ING (1111)")).to_be_visible()
+
+    page.get_by_role("button", name="Sync", exact=True).click()
+    expect(page.get_by_text("DKB: Approve the login in the DKB app")).to_be_visible()
+    expect(page.get_by_text("ING: Approve the login in the ING app")).to_be_visible()
+    anna.approve_in_the_bank_app("DKB")
+    anna.approve_in_the_bank_app("ING")
+    page.get_by_role("button", name="I approved it").click()
+    expect(page.get_by_text("DKB: Sync completed")).to_be_visible()
+    expect(page.get_by_text("ING: Sync completed")).to_be_visible()
+
+
+def test_an_unlinked_bank_leaves_its_accounts(anna: Person) -> None:
+    anna.link_bank()
+    page = anna.page
+    page.once("dialog", lambda question: question.accept())
+    page.get_by_role("button", name="Unlink").click()
+    expect(page.get_by_text("Linked logins")).to_be_hidden()
+
+    anna.load_again("Banking")
+    expect(anna.account("DKB (1111)")).to_contain_text("€1.842,50")
+    expect(page.get_by_text("Linked logins")).to_be_hidden()
+    page.get_by_role("button", name="Sync", exact=True).click()
+    expect(page.get_by_text("No bank is linked.")).to_be_visible()

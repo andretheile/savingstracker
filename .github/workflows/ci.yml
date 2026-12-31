@@ -65,20 +65,19 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          cache: "pip"
+          enable-cache: true
 
       - name: Install Dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          uv sync --locked --extra dev
 
       - name: Run Ruff Linter
         run: |
-          ruff check src/ tests/ e2e/
+          uv run --no-sync ruff check src/ tests/ e2e/
 
       - name: Execute Pytest with Coverage
         env:
@@ -87,7 +86,7 @@ jobs:
           REDIS_URL: redis://localhost:6379/0
           ENCRYPTION_KEY: u6Z...=
         run: |
-          pytest --cov=savingstracker --cov-report=xml --cov-report=term-missing tests/
+          uv run --no-sync pytest --cov=savingstracker --cov-report=xml --cov-report=term-missing tests/
 
       - name: Upload Coverage to Summary
         uses: actions/upload-artifact@v4
@@ -124,11 +123,11 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.12"
-          cache: "pip"
+          enable-cache: true
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
@@ -139,12 +138,12 @@ jobs:
 
       - name: Install Dependencies
         run: |
-          pip install -e ".[e2e]"
+          uv sync --locked --extra e2e
           npm ci --prefix frontend
-          playwright install --only-shell chromium
+          uv run --no-sync playwright install --only-shell chromium
 
       - name: Use SavingsTracker in a Browser
-        run: pytest e2e/ --tracing retain-on-failure
+        run: uv run --no-sync pytest e2e/ --tracing retain-on-failure
 
       # Everything in it is made up, the bank included.
       - name: Keep What Shows Why a Test Failed

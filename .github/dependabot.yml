@@ -10,6 +10,10 @@ updates:
     versioning-strategy: lockfile-only
     allow:
       - dependency-type: all
+    # python-telegram-bot 22.8 allows only httpx below 0.29. Take this out when a newer version of it allows more.
+    ignore:
+      - dependency-name: httpx
+        versions: [">=0.29"]
     # Time for others to notice a release that was made with a stolen account.
     cooldown:
       default-days: 7

@@ -48,7 +48,7 @@ interface BankConnectionRow {
 const OTHER_BANK = '__other__';
 const euro = (v: number) => `€${v.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-export const BankingHub: React.FC<BankingHubProps> = ({ onDataChanged, onSyncBank, isSyncing }) => {
+export const BankingHub: React.FC<BankingHubProps> = ({ accounts, onDataChanged, onSyncBank, isSyncing }) => {
   const [showModal, setShowModal] = useState(false);
   const [showDepotModal, setShowDepotModal] = useState(false);
   const [depotName, setDepotName] = useState('DKB Depot');
@@ -109,14 +109,18 @@ export const BankingHub: React.FC<BankingHubProps> = ({ onDataChanged, onSyncBan
     }
   }, []);
 
+  // The app loads `accounts` anew after each sync; the balances and logins here have to follow.
   useEffect(() => {
     fetchAccounts();
     fetchConnections();
+  }, [accounts, fetchAccounts, fetchConnections]);
+
+  useEffect(() => {
     fetch(`${getApiBase()}/banking/banks`, { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : []))
       .then((list: BankOption[]) => setBanks(list))
       .catch(() => setBanks([]));
-  }, [fetchAccounts, fetchConnections]);
+  }, []);
 
   const chooseBank = (name: string) => {
     setBankChoice(name);

@@ -28,6 +28,7 @@ wheels/
 .pytest_cache/
 .coverage
 htmlcov/
+test-results/
 .nox/
 .tox/
 

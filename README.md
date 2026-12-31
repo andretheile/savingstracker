@@ -256,6 +256,16 @@ pip install -e ".[dev]"
 pytest tests/ -q
 ```
 
+The tests in `e2e/` use SavingsTracker as a person does: they sign in, link a bank and work with the page in a browser. Google and the bank are stand-ins (`e2e/outside.py`), so no real account is involved. Each run starts the app with a database of its own and drops it afterwards.
+
+```bash
+docker compose up -d db redis
+pip install -e ".[e2e]"
+npm ci --prefix frontend
+playwright install chromium
+pytest e2e/              # add --headed to watch
+```
+
 ---
 
 ## License

@@ -44,7 +44,7 @@ from savingstracker.classification.service import (
 from savingstracker.core.dependencies import get_db
 from savingstracker.insights.service import snapshot_user_accounts
 from savingstracker.transactions.models import Transaction
-from savingstracker.transactions.service import add_transaction
+from savingstracker.transactions.service import add_bookings
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/banking", tags=["banking"])
@@ -556,25 +556,10 @@ async def _fetch_and_store_accounts(
 
             if b_acc.iban:
                 raw_txs = await adapter.fetch_transactions(client_data, b_acc.iban, since)
-                imported = 0
-                for r_tx in raw_txs:
-                    try:
-                        await add_transaction(
-                            session=db,
-                            user_id=user.id,
-                            account_id=acc.id,
-                            tx_date=r_tx.transaction_date,
-                            amount=r_tx.amount,
-                            description=r_tx.description,
-                            counterparty=r_tx.counterparty,
-                            reference=r_tx.reference,
-                            bank_connection_id=conn.id,
-                            auto_classify=True,
-                        )
-                        imported += 1
-                    except ValueError:
-                        pass
-                logger.info("Imported %d new transactions for %s", imported, b_acc.iban)
+                new = await add_bookings(
+                    db, user.id, acc.id, raw_txs, bank_connection_id=conn.id
+                )
+                logger.info("Imported %d new transactions for %s", len(new), b_acc.iban)
 
             if b_acc.balance is not None:
                 tx_sum_stmt = select(

@@ -32,7 +32,7 @@ from savingstracker.classification.service import (
     seed_default_categories,
 )
 from savingstracker.transactions.models import Transaction
-from savingstracker.transactions.service import add_transaction
+from savingstracker.transactions.service import add_bookings
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_ZIP_MEMBERS = 200
@@ -52,6 +52,7 @@ class ParsedStatement:
     account_iban: str | None = None
     currency: str = "EUR"
     closing_balance: Decimal | None = None
+    closing_date: date | None = None  # the day of the closing balance
     skipped: int = 0
     warnings: list[str] = field(default_factory=list)
 
@@ -120,8 +121,8 @@ def _strip_ns(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
-def _camt_meta(xml: bytes) -> tuple[str | None, str, Decimal | None, int]:
-    """(account IBAN, currency, closing balance, statement count) from one CAMT document."""
+def _camt_meta(xml: bytes) -> tuple[str | None, str, Decimal | None, date | None]:
+    """(account IBAN, currency, closing balance, its day) from one CAMT document."""
     root = ElementTree.fromstring(xml)
     for el in root.iter():
         el.tag = _strip_ns(el.tag)
@@ -130,6 +131,7 @@ def _camt_meta(xml: bytes) -> tuple[str | None, str, Decimal | None, int]:
     iban = ibans.pop() if len(ibans) == 1 else None
     currency = (stmts[0].findtext("Acct/Ccy") if stmts else None) or "EUR"
     closing: Decimal | None = None
+    closing_day: date | None = None
     if len(stmts) >= 1:
         last = stmts[-1]
         for bal in last.findall("Bal"):
@@ -139,9 +141,10 @@ def _camt_meta(xml: bytes) -> tuple[str | None, str, Decimal | None, int]:
                 if (bal.findtext("CdtDbtInd") or "CRDT") == "DBIT":
                     amount = -amount
                 closing = amount
+                closing_day = parse_date(bal.findtext("Dt/Dt") or bal.findtext("Dt/DtTm"))
                 if code == "CLBD":
                     break
-    return iban, currency, closing, len(stmts)
+    return iban, currency, closing, closing_day
 
 
 def _guard_xml(xml: bytes) -> None:
@@ -158,11 +161,12 @@ def parse_camt(documents: list[bytes]) -> ParsedStatement:
     ibans: set[str] = set()
     currency = "EUR"
     closing: Decimal | None = None
+    closing_day: date | None = None
     kinds: set[str] = set()
     for xml in documents:
         _guard_xml(xml)
         try:
-            iban, currency, closing_doc, _n = _camt_meta(xml)
+            iban, currency, closing_doc, closing_day = _camt_meta(xml)
         except ElementTree.ParseError as exc:
             raise ImportFileError(f"Not a readable CAMT XML file: {exc}") from exc
         kinds.add("CAMT.052" if b"camt.052" in xml[:2048] else "CAMT.054" if b"camt.054" in xml[:2048] else "CAMT.053")
@@ -184,6 +188,7 @@ def parse_camt(documents: list[bytes]) -> ParsedStatement:
         account_iban=ibans.pop() if len(ibans) == 1 else None,
         currency=currency,
         closing_balance=closing if len(documents) == 1 else None,
+        closing_date=closing_day,
         warnings=warnings,
     )
     if len(documents) > 1 and closing is not None:
@@ -481,6 +486,37 @@ class ImportResult:
         }
 
 
+async def _follow_the_balance(
+    session: AsyncSession,
+    account: Account,
+    parsed: ParsedStatement,
+    new: list[Transaction],
+    newest: date | None,
+) -> bool:
+    """Bring the balance in line with a file; True if the file itself said what it was.
+
+    `newest` is the day of the last booking before the import. An initial balance of 0 means that
+    nobody has said yet what is on the account.
+    """
+    from savingstracker.insights.service import ledger_balance
+
+    known = bool(account.initial_balance)
+    initial = Decimal(str(account.initial_balance or 0))
+    if parsed.closing_balance is not None:
+        day = parsed.closing_date or parsed.last_date
+        if not known or newest is None or day is None or day >= newest:
+            account.initial_balance = (
+                initial + parsed.closing_balance - await ledger_balance(session, account, day)
+            )
+            return True
+    if known and newest is not None:
+        # What was booked before does not change what is on the account today.
+        account.initial_balance = initial - sum(
+            (Decimal(str(tx.amount)) for tx in new if tx.transaction_date < newest), Decimal(0)
+        )
+    return False
+
+
 async def import_statement(
     session: AsyncSession,
     user_id: uuid.UUID,
@@ -538,36 +574,13 @@ async def import_statement(
         )
         created = True
 
-    new = dup = 0
-    for raw in parsed.transactions:
-        try:
-            await add_transaction(
-                session,
-                user_id=user_id,
-                account_id=account.id,
-                tx_date=raw.transaction_date,
-                amount=raw.amount,
-                description=raw.description,
-                counterparty=raw.counterparty,
-                reference=raw.reference,
-                auto_classify=False,
-                external_id=raw.external_id,
-            )
-            new += 1
-        except ValueError:
-            dup += 1
-
-    balance_updated = False
-    if parsed.closing_balance is not None:
-        tx_sum = (
-            await session.execute(
-                select(func.coalesce(func.sum(Transaction.amount), 0)).where(
-                    Transaction.account_id == account.id
-                )
-            )
-        ).scalar() or 0
-        account.initial_balance = parsed.closing_balance - Decimal(str(tx_sum))
-        balance_updated = True
+    newest = await session.scalar(
+        select(func.max(Transaction.transaction_date)).where(Transaction.account_id == account.id)
+    )
+    new = await add_bookings(
+        session, user_id, account.id, parsed.transactions, auto_classify=False
+    )
+    balance_updated = await _follow_the_balance(session, account, parsed, new, newest)
     await session.flush()
 
     classified = await reclassify_user_transactions(session, user_id)
@@ -580,7 +593,7 @@ async def import_statement(
     await snapshot_user_accounts(session, user_id)
 
     warnings = list(parsed.warnings)
-    if parsed.closing_balance is None and new:
+    if new and not balance_updated and not account.initial_balance:
         warnings.append(
             "The file has no account balance, so the balance is the sum of the imported bookings. "
             f'Set the real one with: savingstracker account set "{account.name}" --balance <amount>'
@@ -591,8 +604,8 @@ async def import_statement(
         account_created=created,
         source=parsed.source,
         rows=len(parsed.transactions),
-        new_transactions=new,
-        duplicates=dup,
+        new_transactions=len(new),
+        duplicates=len(parsed.transactions) - len(new),
         skipped=parsed.skipped,
         first_date=parsed.first_date,
         last_date=parsed.last_date,

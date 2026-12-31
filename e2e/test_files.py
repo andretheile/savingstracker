@@ -12,6 +12,8 @@ YESTERDAY = TODAY - timedelta(days=1)
 
 # On the current account of each made-up person with a bank, see outside.py.
 RENT = Booking(TODAY, "-1100.00", "Hausverwaltung Muster", "Miete Wohnung 4")
+# From before the time that the bank's interface tells about.
+ZOO = Booking(TODAY - timedelta(days=200), "-40.00", "Zoo", "Eintritt")
 
 
 def test_a_bank_without_an_interface_comes_in_by_file(anna: Person) -> None:
@@ -102,3 +104,44 @@ def test_a_file_that_is_no_statement_is_refused(anna: Person) -> None:
 
     anna.page.get_by_role("button", name="Cancel").click()
     expect(anna.page.get_by_text("No accounts linked")).to_be_visible()
+
+
+def test_an_older_statement_leaves_the_balance_of_today(anna: Person) -> None:
+    anna.link_bank()
+    iban = anna.iban("DKB (1111)")
+
+    old = bank_statement(iban, [ZOO], closing="77.00")
+    expect(anna.import_file(old)).to_contain_text("1 new booking in DKB (1111)")
+    anna.close_import()
+
+    anna.load_again("Banking")
+    expect(anna.account("DKB (1111)")).to_contain_text("€1.842,50")
+
+
+def test_a_file_does_not_double_what_the_bank_has_sent(anna: Person) -> None:
+    anna.link_bank()
+    iban = anna.iban("DKB (1111)")
+
+    result = anna.import_file(dkb(iban, [ZOO, RENT]))
+    expect(result).to_contain_text("1 new booking in DKB (1111)")
+    expect(result).to_contain_text("1 already imported")
+    anna.close_import()
+
+    anna.load_again("Banking")
+    expect(anna.account("DKB (1111)")).to_contain_text("€1.842,50")
+    expect(anna.card("Expenses")).to_contain_text("€1.207,80")
+    anna.open("Transactions")
+    expect(anna.booking("Miete Wohnung 4")).to_have_count(1)
+
+
+def test_the_bank_does_not_double_what_a_file_has_brought(anna: Person) -> None:
+    file = dkb(anna.iban_at_the_bank(), [ZOO, RENT])
+    anna.import_file(file, new_account="Giro")
+    anna.close_import()
+
+    anna.link_bank()
+    expect(anna.account("Giro")).to_contain_text("€1.842,50")
+    expect(anna.card("Expenses")).to_contain_text("€1.207,80")
+    anna.open("Transactions")
+    expect(anna.booking("Miete Wohnung 4")).to_have_count(1)
+    expect(anna.booking("REWE Markt")).to_have_count(2)

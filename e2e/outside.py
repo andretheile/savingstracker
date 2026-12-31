@@ -175,11 +175,11 @@ class Bank:
     async def _app(self, request: Request) -> Response:
         """The bank's app on the phone of its customer."""
         login = request.path_params["login"]
-        waiting = self.customer(login).waiting
+        customer = self.customer(login)
         approve = f'<form method="post" action="/bank/{login}/approve"><button>Approve login</button></form>'
         return HTMLResponse(
-            "<title>Bank app</title><h1>Bank app</h1>"
-            + (approve if waiting else "<p>Nothing to approve</p>")
+            f"<title>Bank app</title><h1>Bank app</h1><p>Your account <code>{customer.current}</code></p>"
+            + (approve if customer.waiting else "<p>Nothing to approve</p>")
             + f'<form method="post" action="/bank/{login}/pay"><label>Shop <input name="who"></label>'
             '<label>Amount <input name="amount"></label><button>Pay by card</button></form>'
         )

@@ -73,6 +73,12 @@ dev = [
     "aiosqlite>=0.20.0",
     "ruff>=0.7.0",
 ]
+# Browser tests in e2e/.
+e2e = [
+    "savingstracker[dev]",
+    "joserfc>=1.0.0",
+    "pytest-playwright>=0.7.0",
+]
 
 [project.scripts]
 savingstracker = "savingstracker.cli:main"

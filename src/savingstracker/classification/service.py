@@ -159,28 +159,77 @@ def holder_name_after_iban(text: str | None) -> str:
     return re.sub(r"\s+", " ", (text or "")[match.end() :]).strip()
 
 
+_PHRASE_TOKEN_RE = re.compile(r"[A-Za-zÄÖÜäöüß0-9]+(?:[&'-][A-Za-zÄÖÜäöüß0-9]+)*")
+# Separators allowed between two words of one phrase (e.g. "CAFE.GUSTAV/STUTTGART").
+_PHRASE_GAP_RE = re.compile(r"[ ./|,;:+_*&-]{1,3}")
+_PHRASE_GLUE_RE = re.compile(r"[./&-]")
+_PHRASE_MAX_WORDS = 3
+_PHRASE_MAX_CONNECTORS = 2
+_PHRASE_MAX_LEN = 80
+
+
+def _is_distinctive_token(token: str) -> bool:
+    low = token.lower()
+    if len(low) < 3 or low.isdigit():
+        return False
+    return low not in _GENERIC_RULE_TOKENS and low not in _GENERIC_PAYROLL_TOKENS
+
+
+def _phrase_in_segment(segment: str) -> str:
+    """Return the first distinctive phrase as an exact slice of ``segment`` (or '')."""
+    tokens = list(_PHRASE_TOKEN_RE.finditer(segment))
+    for i, first in enumerate(tokens):
+        if not _is_distinctive_token(first.group(0)):
+            continue
+        ends = [first.end()]
+        connectors = 0
+        prev = first
+        for tok in tokens[i + 1 :]:
+            if len(ends) >= _PHRASE_MAX_WORDS:
+                break
+            if not _PHRASE_GAP_RE.fullmatch(segment[prev.end() : tok.start()]):
+                break
+            word = tok.group(0)
+            if word.isdigit():
+                break
+            if _is_distinctive_token(word):
+                ends.append(tok.end())
+                connectors = 0
+            else:
+                connectors += 1
+                if connectors > _PHRASE_MAX_CONNECTORS:
+                    break
+            prev = tok
+        start = first.start()
+        # Keep a short leading word glued to the phrase without a space ("HM.COM", "C&A-Online").
+        if i > 0:
+            before = tokens[i - 1]
+            word = before.group(0)
+            if (
+                len(word) < 3
+                and not word.isdigit()
+                and _PHRASE_GLUE_RE.fullmatch(segment[before.end() : start])
+            ):
+                start = before.start()
+        # Drop trailing words until the slice fits; a single long word is truncated.
+        while len(ends) > 1 and ends[-1] - start > _PHRASE_MAX_LEN:
+            ends.pop()
+        return segment[start : ends[-1]][:_PHRASE_MAX_LEN].strip()
+    return ""
+
+
 def _distinctive_phrase(text: str) -> str:
-    """Strip IBANs, legal forms, and SEPA noise; keep a short merchant/employer phrase."""
-    cleaned = IBAN_RE.sub(" ", text or "")
-    cleaned = re.sub(r"[/|,;:+._]+", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        return ""
-    tokens = re.findall(r"[A-Za-zÄÖÜäöüß0-9&-]+", cleaned)
-    kept: list[str] = []
-    for tok in tokens:
-        low = tok.lower().strip("-")
-        if len(low) < 3:
-            continue
-        if low in _GENERIC_RULE_TOKENS or low in _GENERIC_PAYROLL_TOKENS:
-            continue
-        if re.fullmatch(r"\d+", low):
-            continue
-        kept.append(tok)
-    if not kept:
-        return ""
-    phrase = " ".join(kept[:3]).strip()
-    return phrase[:80]
+    """Pick a short merchant/employer phrase that is a real substring of ``text``.
+
+    IBANs, legal forms, SEPA boilerplate and bare numbers are skipped, but the returned
+    phrase keeps the bank's own separators (``CAFE.GUSTAV/STUTTGART``) so a ``contains``
+    rule built from it matches the booking it was learned from.
+    """
+    for segment in IBAN_RE.split(text or ""):
+        phrase = _phrase_in_segment(segment)
+        if phrase:
+            return phrase
+    return ""
 
 
 def rule_value_from_transaction(
@@ -646,6 +695,9 @@ async def learn_classification_rule(
     """Persist a household rule from a manual label so similar bookings auto-classify."""
     value = rule_value_from_transaction(tx, search_hint)
     if not value:
+        return None
+    if tx is not None and not search_hint and value.lower() not in _search_text(tx, "any").lower():
+        # Never persist a learned pattern that cannot match the booking it came from.
         return None
 
     stmt = select(ClassificationRule).where(

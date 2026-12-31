@@ -78,7 +78,7 @@ jobs:
 
       - name: Run Ruff Linter
         run: |
-          ruff check src/ tests/
+          ruff check src/ tests/ e2e/
 
       - name: Execute Pytest with Coverage
         env:
@@ -94,3 +94,62 @@ jobs:
         with:
           name: coverage-report
           path: coverage.xml
+
+  browser:
+    name: Run Browser Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: savingstracker
+          POSTGRES_PASSWORD: changeme
+          POSTGRES_DB: savingstracker
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Dependencies
+        run: |
+          pip install -e ".[e2e]"
+          npm ci --prefix frontend
+          playwright install --with-deps chromium
+
+      - name: Use SavingsTracker in a Browser
+        run: pytest e2e/ --tracing retain-on-failure
+
+      # Everything in it is made up, the bank included.
+      - name: Keep What Shows Why a Test Failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-test-results
+          path: test-results/

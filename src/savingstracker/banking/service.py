@@ -27,7 +27,7 @@ from savingstracker.core.cache import rate_limit_check
 from savingstracker.core.security import decrypt_field, encrypt_field
 from savingstracker.insights.service import set_securities_value, snapshot_user_accounts
 from savingstracker.transactions.models import Transaction
-from savingstracker.transactions.service import add_transaction
+from savingstracker.transactions.service import add_bookings
 
 logger = logging.getLogger(__name__)
 
@@ -289,25 +289,9 @@ async def import_traderepublic(
         )
     web.state.account_iban = data.account_key
 
-    imported = 0
-    for r_tx in data.transactions:
-        try:
-            await add_transaction(
-                session=session,
-                user_id=conn.user_id,
-                account_id=acc.id,
-                tx_date=r_tx.transaction_date,
-                amount=r_tx.amount,
-                description=r_tx.description,
-                counterparty=r_tx.counterparty,
-                reference=r_tx.reference,
-                bank_connection_id=conn.id,
-                auto_classify=True,
-                external_id=r_tx.external_id,
-            )
-            imported += 1
-        except ValueError:
-            pass
+    new = await add_bookings(
+        session, conn.user_id, acc.id, data.transactions, bank_connection_id=conn.id
+    )
     if data.balance is not None:
         tx_sum = (
             await session.execute(
@@ -328,7 +312,7 @@ async def import_traderepublic(
     await session.flush()
     return {
         "accounts": 1,
-        "new_transactions": imported,
+        "new_transactions": len(new),
         "classified": classified,
         "since": str(since_date),
         "securities_value": float(data.securities_value) if data.securities_value is not None else None,
@@ -545,24 +529,10 @@ async def _execute_import(
 
             # Fetch & import transactions
             raw_txs = await adapter.fetch_transactions(session_data, b_acc.iban, since_date)
-            for r_tx in raw_txs:
-                try:
-                    await add_transaction(
-                        session=session,
-                        user_id=conn.user_id,
-                        account_id=acc.id,
-                        tx_date=r_tx.transaction_date,
-                        amount=r_tx.amount,
-                        description=r_tx.description,
-                        counterparty=r_tx.counterparty,
-                        reference=r_tx.reference,
-                        bank_connection_id=conn.id,
-                        auto_classify=True,
-                    )
-                    imported_total += 1
-                except ValueError:
-                    # Duplicate skipped
-                    pass
+            new = await add_bookings(
+                session, conn.user_id, acc.id, raw_txs, bank_connection_id=conn.id
+            )
+            imported_total += len(new)
 
             if b_acc.balance is not None:
                 tx_sum_stmt = select(func.coalesce(func.sum(Transaction.amount), 0)).where(

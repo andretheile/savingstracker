@@ -49,7 +49,7 @@ from savingstracker.kpis.service import (
 )
 from savingstracker.sync import state as st
 from savingstracker.transactions.models import Transaction
-from savingstracker.transactions.service import add_transaction
+from savingstracker.transactions.service import add_bookings
 from savingstracker.users.models import User
 
 logger = logging.getLogger(__name__)
@@ -447,23 +447,9 @@ async def _persist_imported_data(
 
             raw_txs = tx_by_iban.get(b_acc.iban)
             if raw_txs is not None:
-                for r_tx in raw_txs:
-                    try:
-                        await add_transaction(
-                            session=session,
-                            user_id=user.id,
-                            account_id=acc.id,
-                            tx_date=r_tx.transaction_date,
-                            amount=r_tx.amount,
-                            description=r_tx.description,
-                            counterparty=r_tx.counterparty,
-                            reference=r_tx.reference,
-                            auto_classify=True,
-                            external_id=r_tx.external_id,
-                        )
-                        summary.new_transactions += 1
-                    except ValueError:
-                        pass  # duplicate import_hash
+                summary.new_transactions += len(
+                    await add_bookings(session, user.id, acc.id, raw_txs)
+                )
                 if b_acc.iban:
                     summary.completed_ibans.append(b_acc.iban.replace(" ", "").upper())
 

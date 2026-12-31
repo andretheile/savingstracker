@@ -20,9 +20,10 @@ from typer.testing import CliRunner
 
 from savingstracker import cli
 from savingstracker.accounts.models import Account
-from savingstracker.accounts.service import create_account
+from savingstracker.accounts.service import create_account, get_account_balance
 from savingstracker.auth.dependencies import get_current_user, require_login
 from savingstracker.banking import service as banking_service
+from savingstracker.banking.adapters.base import RawTransaction
 from savingstracker.banking.banks import resolve_fints_url, upgrade_legacy_url
 from savingstracker.banking.models import BankConnection
 from savingstracker.banking.traderepublic_web import TRFetchResult, TRState
@@ -53,7 +54,7 @@ from savingstracker.transactions.importers import (
     parse_statement,
 )
 from savingstracker.transactions.models import Transaction
-from savingstracker.transactions.service import add_transaction
+from savingstracker.transactions.service import add_bookings, add_transaction
 from savingstracker.users.models import User
 
 TODAY = date(2026, 12, 13)
@@ -253,13 +254,77 @@ async def test_camt_import_matches_account_by_iban_and_sets_balance(session, use
     giro = await create_account(session, user.id, "DKB Giro", iban="DE12120300000012345678")
     res = await import_statement(session, user.id, parse_statement(CAMT))
     assert res.account_id == giro.id and res.balance_updated
-    from savingstracker.accounts.service import get_account_balance
-
     assert await get_account_balance(session, giro.id) == Decimal("1234.56")
 
     other = await create_account(session, user.id, "Other", iban="DE89370400440532013000")
     with pytest.raises(ImportFileError, match="belongs to account"):
         await import_statement(session, user.id, parse_statement(CAMT), account=other)
+
+
+def _csv(*rows: str) -> bytes:
+    """Bookings as day,payee,amount in a CSV file."""
+    header = "Booking Date,Partner Name,Payment Reference,Amount (EUR)"
+    lines = [row.split(",") for row in rows]
+    return "\n".join([header, *(f"{day},{who},Card,{amount}" for day, who, amount in lines)]).encode()
+
+
+def _from_the_bank(day: date, who: str, amount: str) -> RawTransaction:
+    return RawTransaction(day, None, Decimal(amount), f"{who} says thanks", who)
+
+
+@pytest.mark.asyncio
+async def test_of_two_equal_payments_the_file_adds_the_one_the_bank_has_not_sent(session, user):
+    acc = await create_account(session, user.id, "Giro")
+    day = date(2026, 3, 1)
+    assert len(await add_bookings(session, user.id, acc.id, [_from_the_bank(day, "Bakery", "-3.50")])) == 1
+
+    file = _csv("2026-03-01,Kiosk,-3.50", "2026-03-01,Bakery,-3.50", "2026-03-02,Bakery,-3.50")
+    res = await import_statement(session, user.id, parse_statement(file), account=acc)
+    assert (res.new_transactions, res.duplicates) == (2, 1)
+    again = await import_statement(session, user.id, parse_statement(file), account=acc)
+    assert (again.new_transactions, again.duplicates) == (0, 3)
+
+    # The bank now sends all three, in its own words.
+    everything = [
+        _from_the_bank(day, "Kiosk", "-3.50"),
+        _from_the_bank(day, "Bakery", "-3.50"),
+        _from_the_bank(date(2026, 3, 2), "Bakery", "-3.50"),
+    ]
+    assert await add_bookings(session, user.id, acc.id, everything) == []
+    stored = (await session.execute(select(Transaction))).scalars().all()
+    assert sorted((tx.transaction_date.day, tx.counterparty) for tx in stored) == [
+        (1, "Bakery"),
+        (1, "Kiosk"),
+        (2, "Bakery"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_older_files_leave_a_known_balance_alone(session, user):
+    acc = await create_account(session, user.id, "Card", iban="DE12120300000012345678", initial_balance=100.0)
+    await import_statement(session, user.id, parse_statement(_csv("2026-05-10,Zoo,-20.00")), account=acc)
+    assert await get_account_balance(session, acc.id) == Decimal("80.00")
+
+    # A list without a balance, then a statement with one: both from before the zoo.
+    older = await import_statement(session, user.id, parse_statement(_csv("2026-04-10,Shop,-5.00")), account=acc)
+    assert older.warnings == []
+    statement = await import_statement(session, user.id, parse_statement(CAMT))
+    assert (statement.new_transactions, statement.balance_updated) == (1, False)
+    assert await get_account_balance(session, acc.id) == Decimal("80.00")
+
+    await import_statement(session, user.id, parse_statement(_csv("2026-05-11,Shop,-5.00")), account=acc)
+    assert await get_account_balance(session, acc.id) == Decimal("75.00")
+
+
+@pytest.mark.asyncio
+async def test_an_older_statement_tells_a_balance_nobody_knew(session, user):
+    acc = await create_account(session, user.id, "Giro", iban="DE12120300000012345678")
+    first = await import_statement(session, user.id, parse_statement(_csv("2026-05-10,Zoo,-20.00")), account=acc)
+    assert any("no account balance" in w for w in first.warnings)
+
+    res = await import_statement(session, user.id, parse_statement(CAMT))  # closes with 1234.56 in March
+    assert res.balance_updated
+    assert await get_account_balance(session, acc.id) == Decimal("1214.56")
 
 
 # ── recurring payments ──────────────────────────────────────────────────────

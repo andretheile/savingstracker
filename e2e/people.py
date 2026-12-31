@@ -83,6 +83,15 @@ class Person:
 
     # ── files and balances ──
 
+    def iban(self, account: str) -> str:
+        return self.account(account).locator("code").inner_text()
+
+    def iban_at_the_bank(self) -> str:
+        phone = self.on_the_phone()
+        iban = phone.locator("code").inner_text()
+        phone.close()
+        return iban
+
     def import_file(
         self, file: File, account: str = "", new_account: str = "", personal: bool = False
     ) -> Locator:
@@ -112,9 +121,6 @@ class Person:
         self.account(account).get_by_role("button", name="Set balance").click()
 
     # ── what the page shows ──
-
-    def iban(self, account: str) -> str:
-        return self.account(account).locator("code").inner_text()
 
     def card(self, title: str) -> Locator:
         """One of the four numbers above every page."""

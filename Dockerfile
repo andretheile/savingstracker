@@ -16,7 +16,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
 
 RUN uv venv /app/.venv && \
-    uv pip install --python /app/.venv/bin/python ".[all]"
+    uv pip install --python /app/.venv/bin/python ".[all,traderepublic]"
 
 # ── Runtime ────────────────────────────────────────────────
 FROM python:3.12-slim AS runtime

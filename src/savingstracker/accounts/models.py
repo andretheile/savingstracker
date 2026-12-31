@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 
-from sqlalchemy import Boolean, ForeignKey, Numeric, String
+from sqlalchemy import Boolean, DateTime, ForeignKey, Numeric, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from savingstracker.core.base_model import Base, TimestampMixin, UUIDMixin, UUIDType
@@ -29,6 +30,11 @@ class Account(UUIDMixin, TimestampMixin, Base):
         Boolean, default=True, nullable=False
     )
     is_depot: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Market value of the securities held in a depot (None when unknown / not a depot).
+    securities_value: Mapped[float | None] = mapped_column(Numeric(14, 2), nullable=True)
+    securities_value_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     # Relationships
     user = relationship("User", back_populates="accounts")

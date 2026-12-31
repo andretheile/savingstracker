@@ -317,13 +317,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool(
         "sync_bank",
         "Refresh live bank balances and transactions via FinTS using the stored encrypted PIN. "
-        "If the bank needs app approval, tell the user to confirm in the DKB app, then call confirm_bank_sync. "
+        "If the bank needs app approval, tell the user to confirm in their banking app (DKB, Trade Republic, …), then call confirm_bank_sync. "
         "Never ask for a PIN or TAN.",
         {},
     ),
     _tool(
         "confirm_bank_sync",
-        "Finish a bank refresh after the user approved the login in the DKB app. "
+        "Finish a bank refresh after the user approved the login in their banking app. "
         "Call only after sync_bank returned needs_approval and the user said they approved it. "
         "Never ask for a PIN or TAN.",
         {},

@@ -17,17 +17,18 @@ src/savingstracker/
 ├── manage/           # Stateful domain CLI (`tx`, `account`, `kpi`) with rule learning & KPI refresh
 ├── migrate.py        # Packaged plain-SQL migration runner
 ├── migrations/       # Versioned SQL migrations + views (account_balances, transactions_enriched, monthly_cashflow, monthly_category_totals, kpi_latest)
-├── sync/             # Headless FinTS sync, 0600 token/pending-TAN files, backfill, status
+├── sync/             # Headless FinTS + Trade Republic sync, 0600 token/pending-TAN files, backfill, status, depot value
 ├── core/             # Async SQLAlchemy engine (PGOPTIONS-aware), sessions, Fernet, optional Redis
 ├── auth/             # Google OAuth, session, invites, admin household wipe
 ├── users/            # Household row, Telegram link, per-household secrets
 ├── accounts/         # Giro / depot flags, household inclusion
-├── banking/          # FinTS connect, stored PIN, Sync / confirm
-├── transactions/     # Import hash, classify, exclude
+├── banking/          # FinTS + Trade Republic connect, stored PIN / encrypted TR session, Sync / confirm for several banks
+├── transactions/     # Import hash, classify, exclude, CSV / CAMT statement import
 ├── classification/   # Categories and rules
 ├── kpis/             # Formulas and snapshots
 ├── projections/      # Compound growth
 ├── balance_sheets/   # Period income vs expense
+├── insights/         # Net worth snapshots, recurring-payment detection, budgets, alert log
 ├── llm/              # OpenRouter tool loop (web chat + Telegram)
 ├── scheduler/        # Celery monthly digest and stale-connection check
 └── telegram_bot/     # Polling, pairing codes, /sync
@@ -168,6 +169,7 @@ Timezone `Europe/Berlin`.
 |:--|:--|:--|
 | Monthly reports | 1st, 08:00 | `generate_all_monthly_reports` → per-household Telegram digest |
 | Stale connections | Daily 06:00 | Mark bank links idle > 30 days |
+| Insight alerts | Daily 07:30 | `send_insight_alerts` → Telegram message for budgets at 80% / 100% and new or pricier subscriptions (each alert once) |
 
 Beat schedule entries must not include a `description` key (Celery 5.6 `ScheduleEntry` rejects it).
 

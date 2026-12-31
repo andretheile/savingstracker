@@ -9,9 +9,10 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 from fints.client import NeedTANResponse
 from fints.exceptions import FinTSClientPINError
@@ -24,6 +25,12 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 PIN = "24680"
+TIMEZONE = "Europe/Berlin"
+
+
+def today() -> date:
+    """The same day for the app, the browser, the bank and the tests, wherever they run."""
+    return datetime.now(ZoneInfo(TIMEZONE)).date()
 
 
 # ── Google ───────────────────────────────────────────────
@@ -139,8 +146,7 @@ class Bank:
         if login not in self._customers:
             number = f"DE021203000{len(self._customers):07d}"
             current, savings = f"{number}1111", f"{number}2222"
-            today = date.today()
-            last_month = today.replace(day=1) - timedelta(days=1)
+            last_month = today().replace(day=1) - timedelta(days=1)
             self._customers[login] = Customer(
                 current,
                 savings,
@@ -148,13 +154,13 @@ class Bank:
                 {
                     current: [
                         Booking(last_month, "-61.20", "REWE Markt", "Einkauf"),
-                        Booking(today, "3200.00", "Beispiel GmbH", "Gehalt"),
-                        Booking(today, "-1100.00", "Hausverwaltung Muster", "Miete Wohnung 4"),
-                        Booking(today, "-84.30", "REWE Markt", "Einkauf"),
-                        Booking(today, "-23.50", "Kiosk am Park", "Danke"),
-                        Booking(today, "-300.00", "Test Person", "Sparen", savings),
+                        Booking(today(), "3200.00", "Beispiel GmbH", "Gehalt"),
+                        Booking(today(), "-1100.00", "Hausverwaltung Muster", "Miete Wohnung 4"),
+                        Booking(today(), "-84.30", "REWE Markt", "Einkauf"),
+                        Booking(today(), "-23.50", "Kiosk am Park", "Danke"),
+                        Booking(today(), "-300.00", "Test Person", "Sparen", savings),
                     ],
-                    savings: [Booking(today, "300.00", "Test Person", "Sparen", current)],
+                    savings: [Booking(today(), "300.00", "Test Person", "Sparen", current)],
                 },
             )
         return self._customers[login]
@@ -169,11 +175,11 @@ class Bank:
     async def _app(self, request: Request) -> Response:
         """The bank's app on the phone of its customer."""
         login = request.path_params["login"]
-        waiting = self.customer(login).waiting
+        customer = self.customer(login)
         approve = f'<form method="post" action="/bank/{login}/approve"><button>Approve login</button></form>'
         return HTMLResponse(
-            "<title>Bank app</title><h1>Bank app</h1>"
-            + (approve if waiting else "<p>Nothing to approve</p>")
+            f"<title>Bank app</title><h1>Bank app</h1><p>Your account <code>{customer.current}</code></p>"
+            + (approve if customer.waiting else "<p>Nothing to approve</p>")
             + f'<form method="post" action="/bank/{login}/pay"><label>Shop <input name="who"></label>'
             '<label>Amount <input name="amount"></label><button>Pay by card</button></form>'
         )
@@ -191,7 +197,7 @@ class Bank:
         customer, form = self.customer(login), await request.form()
         amount = Decimal(str(form["amount"]))
         customer.bookings[customer.current].append(
-            Booking(date.today(), str(-amount), str(form["who"]), "Kartenzahlung")
+            Booking(today(), str(-amount), str(form["who"]), "Kartenzahlung")
         )
         customer.balances[customer.current] = str(
             Decimal(customer.balances[customer.current]) - amount
@@ -264,19 +270,24 @@ def bank_connection(bank: Bank) -> type:
         ) -> tuple[list[bytes], list[bytes]]:
             bookings = self._only_after_approval().bookings[account.iban]
             asked_for = [b for b in bookings if start <= b.day <= end]
-            return [_statement(account.iban, asked_for)], []
+            return [camt(account.iban, asked_for)], []
 
     return Connection
 
 
-def _statement(iban: str, bookings: list[Booking]) -> bytes:
-    """A CAMT.052 file, the form in which German banks hand out their bookings."""
+def camt(iban: str, bookings: list[Booking], closing: str = "") -> bytes:
+    """The form in which German banks hand out bookings: CAMT.052 over the interface; CAMT.053,
+    which also says what was on the account at the end, for a statement that people download."""
 
     def entry(number: int, booking: Booking) -> str:
         amount = Decimal(booking.amount)
         incoming = amount > 0
         party = "Dbtr" if incoming else "Cdtr"
-        account = f"<{party}Acct><Id><IBAN>{booking.iban}</IBAN></Id></{party}Acct>" if booking.iban else ""
+        account = (
+            f"<{party}Acct><Id><IBAN>{booking.iban}</IBAN></Id></{party}Acct>"
+            if booking.iban
+            else ""
+        )
         return (
             f'<Ntry><Amt Ccy="EUR">{abs(amount)}</Amt>'
             f"<CdtDbtInd>{'CRDT' if incoming else 'DBIT'}</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts>"
@@ -287,11 +298,20 @@ def _statement(iban: str, bookings: list[Booking]) -> bytes:
         )
 
     entries = "".join(entry(number, booking) for number, booking in enumerate(bookings))
+    kind, root, part = (
+        ("053", "BkToCstmrStmt", "Stmt") if closing else ("052", "BkToCstmrAcctRpt", "Rpt")
+    )
+    balance = (
+        f'<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="EUR">{closing}</Amt>'
+        f"<CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>{max(b.day for b in bookings)}</Dt></Dt></Bal>"
+        if closing
+        else ""
+    )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
-        '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08"><BkToCstmrAcctRpt><Rpt>'
-        f"<Acct><Id><IBAN>{iban}</IBAN></Id><Ccy>EUR</Ccy></Acct>{entries}"
-        "</Rpt></BkToCstmrAcctRpt></Document>"
+        f'<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.{kind}.001.08"><{root}><{part}>'
+        f"<Acct><Id><IBAN>{iban}</IBAN></Id><Ccy>EUR</Ccy></Acct>{balance}{entries}"
+        f"</{part}></{root}></Document>"
     ).encode()
 
 

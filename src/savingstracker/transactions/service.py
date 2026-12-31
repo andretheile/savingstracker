@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from collections import defaultdict
 from collections.abc import Sequence
 from datetime import date
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,6 +16,9 @@ from sqlalchemy.orm import selectinload
 
 from savingstracker.classification.service import classify_transaction
 from savingstracker.transactions.models import Transaction
+
+if TYPE_CHECKING:
+    from savingstracker.banking.adapters.base import RawTransaction
 
 
 def generate_import_hash(
@@ -86,6 +91,94 @@ async def add_transaction(
             await session.flush()
 
     return tx
+
+
+async def add_bookings(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    account_id: uuid.UUID,
+    bookings: Sequence[RawTransaction],
+    *,
+    bank_connection_id: uuid.UUID | None = None,
+    auto_classify: bool = True,
+) -> list[Transaction]:
+    """Store what a bank or a file says about an account; return the bookings that were new.
+
+    A booking is known if its source has brought it before, or if another kind of source has: the
+    bank's interface and a CSV file describe the same payment in different words. Between those two
+    the day and the amount decide, one for one, so two equal payments on a day stay two.
+    """
+    added = []
+    for booking in await _without_twins(session, account_id, bookings):
+        try:
+            tx = await add_transaction(
+                session,
+                user_id=user_id,
+                account_id=account_id,
+                tx_date=booking.transaction_date,
+                amount=booking.amount,
+                description=booking.description,
+                counterparty=booking.counterparty,
+                reference=booking.reference,
+                bank_connection_id=bank_connection_id,
+                auto_classify=auto_classify,
+                external_id=booking.external_id,
+            )
+        except ValueError:
+            continue  # its source has brought it before
+        added.append(tx)
+    return added
+
+
+async def _without_twins(
+    session: AsyncSession, account_id: uuid.UUID, bookings: Sequence[RawTransaction]
+) -> list[RawTransaction]:
+    """Leave out the bookings that a source of the other kind has brought: one that gives each
+    booking an id (CSV files), or one that does not (FinTS, CAMT files)."""
+    if not bookings:
+        return []
+    days = [booking.transaction_date for booking in bookings]
+    stored = await session.execute(
+        select(Transaction).where(
+            Transaction.account_id == account_id,
+            Transaction.transaction_date.between(min(days), max(days)),
+        )
+    )
+    known: set[str | None] = set()
+    twins: dict[tuple[bool, date, Decimal], list[Transaction]] = defaultdict(list)
+    for tx in stored.scalars():
+        amount = Decimal(str(tx.amount))
+        by_words = generate_import_hash(account_id, tx.transaction_date, amount, tx.description)
+        known.add(tx.import_hash)
+        twins[tx.import_hash != by_words, tx.transaction_date, amount].append(tx)
+
+    def is_known(booking: RawTransaction) -> bool:
+        if booking.external_id:
+            return generate_external_import_hash(account_id, booking.external_id) in known
+        words = (booking.transaction_date, booking.amount, booking.description)
+        return generate_import_hash(account_id, *words) in known
+
+    kept = [booking for booking in bookings if is_known(booking)]
+    rest = [booking for booking in bookings if not is_known(booking)]
+    # Of several payments with one day and amount, those with the same name belong together.
+    for same_name in (True, False):
+        alone = []
+        for booking in rest:
+            key = (not booking.external_id, booking.transaction_date, Decimal(str(booking.amount)))
+            twin = next(
+                (
+                    tx
+                    for tx in twins[key]
+                    if not same_name or tx.counterparty.casefold() == booking.counterparty.casefold()
+                ),
+                None,
+            )
+            if twin is None:
+                alone.append(booking)
+            else:
+                twins[key].remove(twin)
+        rest = alone
+    return kept + rest
 
 
 async def list_transactions(

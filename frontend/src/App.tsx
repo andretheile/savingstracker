@@ -12,6 +12,7 @@ import { HouseholdMembersCard } from './components/HouseholdMembersCard';
 import { AddTransactionModal } from './components/AddTransactionModal';
 import { AdminHouseholdsCard } from './components/AdminHouseholdsCard';
 import { SyncBankModal, type SyncResult } from './components/SyncBankModal';
+import { InsightsPanel } from './components/InsightsPanel';
 import { fetchJson, loadDashboard } from './api';
 import type { Account, BalanceSheetData, KPISnapshot, Transaction } from './types';
 
@@ -106,7 +107,7 @@ export function App() {
     setIsSyncing(true);
     try {
       const result = await fetchJson<SyncResult>('/banking/sync', { method: 'POST' });
-      if (result.status === 'synced' || result.status === 'multi') {
+      if (result.status === 'synced' || result.status === 'multi' || result.connections?.some((c) => c.status === 'synced')) {
         await refresh();
       }
       setSyncResult(result);
@@ -124,7 +125,7 @@ export function App() {
     setSyncConfirming(true);
     try {
       const result = await fetchJson<SyncResult>('/banking/sync/confirm', { method: 'POST' });
-      if (result.status === 'synced') {
+      if (result.status === 'synced' || result.status === 'multi' || result.connections?.some((c) => c.status === 'synced')) {
         await refresh();
       }
       setSyncResult(result);
@@ -269,6 +270,7 @@ export function App() {
 
         {activeTab === 'overview' && (
           <>
+            <InsightsPanel refreshKey={transactions} />
             <BalanceSheetView balanceSheet={balanceSheet} />
             <ProjectionSimulator
               currentBalance={totalBalance}

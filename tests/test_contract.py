@@ -19,9 +19,10 @@ def test_version_matches_package_metadata() -> None:
 
 def test_packaged_migrations_are_discoverable() -> None:
     migrations = migrate.discover()
-    assert [m.version for m in migrations] == [1, 2]
+    assert [m.version for m in migrations] == [1, 2, 3]
     assert migrations[0].filename == "0001_init.sql"
     assert migrations[1].filename == "0002_cashflow_and_kpis.sql"
+    assert migrations[2].filename == "0003_budgets_snapshots_imports.sql"
     assert migrations[0].path.parent == migrate.default_migrations_dir()
 
 

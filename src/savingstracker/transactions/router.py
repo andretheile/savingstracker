@@ -3,7 +3,7 @@
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -192,3 +192,51 @@ async def api_list_transactions(
         limit=limit,
     )
     return [_to_response(tx) for tx in txs]
+
+
+@router.post("/import")
+async def api_import_statement(
+    user: CurrentUser,
+    file: UploadFile = File(..., description="CSV export, CAMT .xml, or .zip of CAMT files"),
+    account_id: str | None = Form(None),
+    new_account_name: str | None = Form(None),
+    personal: bool = Form(False),
+    invert_sign: bool | None = Form(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Import bookings from a bank's CSV/CAMT export into an account (dedupes re-imports)."""
+    from savingstracker.accounts.models import Account
+    from savingstracker.transactions.importers import (
+        MAX_FILE_BYTES,
+        ImportFileError,
+        import_statement,
+        parse_statement,
+    )
+
+    data = await file.read(MAX_FILE_BYTES + 1)
+    try:
+        parsed = parse_statement(data, file.filename or "", invert_sign=invert_sign)
+        account = None
+        if account_id:
+            try:
+                acc_uuid = uuid.UUID(account_id)
+            except ValueError as exc:
+                raise ImportFileError("Unknown account.") from exc
+            account = (
+                await db.execute(
+                    select(Account).where(Account.id == acc_uuid, Account.user_id == user.id)
+                )
+            ).scalar_one_or_none()
+            if account is None:
+                raise ImportFileError("Unknown account.")
+        result = await import_statement(
+            db,
+            user.id,
+            parsed,
+            account=account,
+            new_account_name=new_account_name,
+            include_in_household=False if personal else None,
+        )
+    except ImportFileError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    return result.to_dict()

@@ -1,0 +1,18 @@
+# One pull request a week with newer versions for uv.lock. It shows whether the tests still pass with them, before
+# someone who runs `pip install savingstracker` gets them.
+version: 2
+updates:
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    # pyproject.toml says what others may install. It stays as it is.
+    versioning-strategy: lockfile-only
+    allow:
+      - dependency-type: all
+    # Time for others to notice a release that was made with a stolen account.
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]

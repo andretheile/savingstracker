@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cryptography.fernet import Fernet
+from fastapi import Depends, FastAPI
 
 from savingstracker.config import Settings
 from savingstracker.core.cache import (
@@ -14,7 +15,7 @@ from savingstracker.core.cache import (
     rate_limit_check,
 )
 from savingstracker.core.database import dispose_engine, get_session, get_standalone_session
-from savingstracker.core.dependencies import get_db
+from savingstracker.core.dependencies import db_session, get_db
 from savingstracker.core.security import _get_fernet, decrypt_field, encrypt_field
 
 
@@ -168,10 +169,43 @@ async def test_database_and_dependencies():
         async with get_standalone_session() as session:
             assert session == mock_session
 
-        async for session in get_db():
+        async for session in db_session():
             assert session == mock_session
 
     mock_engine = AsyncMock()
     with patch("savingstracker.core.database.engine", mock_engine):
         await dispose_engine()
         mock_engine.dispose.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_a_change_is_saved_before_the_answer_leaves():
+    """The page loads its numbers again as soon as it has the answer."""
+    happened = []
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def commit(self):
+            happened.append("saved")
+
+    app = FastAPI()
+
+    @app.get("/")
+    async def change(db=Depends(get_db)):
+        assert isinstance(db, Session)
+
+    # The usual test clients wait for the end of the request, which hides the order.
+    async def send(message):
+        if message["type"] == "http.response.start":
+            happened.append(message["status"])
+
+    request = {"type": "http", "method": "GET", "path": "/", "query_string": b"", "headers": []}
+    with patch("savingstracker.core.dependencies.async_session_factory", Session):
+        await app(request, AsyncMock(return_value={"type": "http.request"}), send)
+
+    assert happened == ["saved", 200]
